@@ -535,7 +535,10 @@ function initProgress() {
 // ── 헬퍼 ────────────────────────────────────────────────────────────────────
 // 동적 임직원 데이터 (App state와 동기화됨)
 let _people = PEOPLE.map(p=>({...p,empStatus:"재직"}));
-function getPerson(empNo) { return _people.find(p=>p.empNo===empNo)||{empNo,name:empNo===NONE?"없음":"-",dept:"-",title:"-"}; }
+function getPerson(empNo) {
+  if (empNo==="admin") return {empNo:"admin",name:"HR 관리자",dept:"인사팀",title:"관리자"};   // 관리자 처리 이력(재작성 요청) 표시용
+  return _people.find(p=>p.empNo===empNo)||{empNo,name:empNo===NONE?"없음":"-",dept:"-",title:"-"};
+}
 function getRow(progressRows,t,s) { return progressRows.find(r=>r.targetEmpNo===t&&r.stage===s); }
 function getEvaluators(assignments,t,s) {
   const v = assignments.find(a=>a.targetEmpNo===t)?.[s]||[];
@@ -745,6 +748,74 @@ const ACH_WEIGHTS_DEFAULT = {"자기진단":20,"1차평가":30,"2차평가":30,"
 const SKA = (t,st,ev,kid) => `${t}|업적|${st}|${ev}|${kid}`;
 const KPI_CONFIRM_STAGE_RANK = {"1차컨펌":1,"2차컨펌":2,"최종컨펌":3};
 
+// ── KPI 구성: ① 사업계획 연계 과제 + ② 핵심 추진과제 ────────────────────────────
+// 관리자 'KPI 구성 설정'에서 구분별 배점·항목 수를 바꾼다 (settings.hr_kpi_structure — 저장 버튼을 눌러야 반영).
+// KPI 항목의 cat("biz"|"core")이 어느 구분인지 나타낸다. cat 이 없는 항목 = 예전 방식(구분 없음)으로 작성된 KPI.
+const KPI_GROUPS_DEFAULT = [
+  {id:"biz",  no:"①", name:"사업계획 연계 과제", short:"연계과제", points:70, count:3,
+    guide:"사업계획과 연계된 개인 과제를 작성하세요."},
+  {id:"core", no:"②", name:"핵심 추진과제", short:"핵심과제", points:30, count:1,
+    guide:"조직의 중장기 경쟁력 및 운영 안정성 강화를 위한 팀별 미션형 과제를 작성하세요. (별도 안내된 팀별 핵심 추진과제)"},
+];
+const KPI_GROUP_STYLE = {
+  biz:  {chip:"bg-blue-900/50 text-blue-300 border-blue-500/60", bar:"border-l-blue-500", head:"text-blue-300", dot:"bg-blue-600 text-white", txt:"text-blue-400"},
+  core: {chip:"bg-rose-900/50 text-rose-300 border-rose-500/60", bar:"border-l-rose-500", head:"text-rose-300", dot:"bg-rose-600 text-white", txt:"text-rose-400"},
+};
+// 저장된 설정 → 구분 목록. 값이 잘못됐으면 기본값(연계 70점·3개 + 핵심 30점·1개)을 쓴다.
+function getKpiGroups(cfg){
+  const stored=(cfg&&Array.isArray(cfg.groups))?cfg.groups:[];
+  const out=KPI_GROUPS_DEFAULT.map(d=>{
+    const s=stored.find(g=>g&&g.id===d.id)||{};
+    const count=Number.isInteger(s.count)&&s.count>=0&&s.count<=10?s.count:d.count;
+    const points=Number.isInteger(s.points)&&s.points>=0&&s.points<=100?s.points:d.points;
+    return {...d,count,points,guide:typeof s.guide==="string"?s.guide:d.guide};
+  });
+  return checkKpiGroupsConfig(out).length?KPI_GROUPS_DEFAULT.map(d=>({...d})):out;
+}
+// 관리자 설정 검사: 항목 수 0~10개, 항목당 1점 이상, 배점 합계 100점
+function checkKpiGroupsConfig(groups){
+  const errs=[];
+  groups.forEach(g=>{
+    if(!Number.isInteger(g.count)||g.count<0||g.count>10) errs.push(`${g.name}: 항목 수는 0~10개로 입력하세요.`);
+    else if(!Number.isInteger(g.points)||g.points<0) errs.push(`${g.name}: 배점은 0 이상의 정수로 입력하세요.`);
+    else if(g.count===0&&g.points!==0) errs.push(`${g.name}: 항목이 0개이면 배점도 0점이어야 합니다.`);
+    else if(g.count>0&&g.points<g.count) errs.push(`${g.name}: 배점이 항목 수 이상이어야 합니다(항목당 1점 이상).`);
+  });
+  const sum=groups.reduce((a,g)=>a+(Number(g.points)||0),0);
+  if(sum!==100) errs.push(`배점 합계가 100점이어야 합니다 (현재 ${sum}점).`);
+  return errs;
+}
+// KPI 항목이 현재 구성 기준에 맞는지 검사 → 문제 목록 (빈 배열이면 기준 충족)
+function checkKpiItems(items,groups){
+  const errs=[];
+  const active=groups.filter(g=>g.count>0);
+  active.forEach(g=>{
+    const its=items.filter(i=>i&&i.cat===g.id);
+    const sum=its.reduce((a,i)=>a+(Number(i.weight)||0),0);
+    if(its.length!==g.count) errs.push(`${g.name}: ${g.count}개 항목이 필요합니다 (현재 ${its.length}개).`);
+    if(its.some(i=>!String(i.title||"").trim())) errs.push(`${g.name}: 과제명을 모두 입력하세요.`);
+    if(its.some(i=>!Number.isInteger(Number(i.weight))||Number(i.weight)<1)) errs.push(`${g.name}: 항목별 배점은 1점 이상의 정수로 입력하세요.`);
+    if(sum!==g.points) errs.push(`${g.name}: 배점 합계가 ${g.points}점이어야 합니다 (현재 ${sum}점).`);
+  });
+  const loose=items.filter(i=>!i||!active.some(g=>g.id===i.cat)).length;
+  if(loose) errs.push(`구분(연계/핵심)이 없는 항목이 ${loose}개 있습니다.`);
+  return errs;
+}
+// "none"(항목 없음) | "ok"(기준 충족) | "legacy"(구분 없는 예전 방식) | "mismatch"(기준과 다름)
+function getKpiFormState(items,groups){
+  if(!items||!items.length) return "none";
+  if(!items.some(i=>i&&i.cat)) return "legacy";
+  return checkKpiItems(items,groups).length?"mismatch":"ok";
+}
+// 이 KPI가 어느 구분(① 연계과제 70점 / ② 핵심과제 30점)인지 보여주는 표시. mini=번호만, showNone=구분 없는 항목도 표시
+function KpiCatBadge({cat,groups,mini,showNone}){
+  const g=(groups||KPI_GROUPS_DEFAULT).find(x=>x.id===cat);
+  if(!g) return showNone?<span className="inline-flex items-center rounded-full border border-slate-600 bg-slate-700/50 px-2 py-0.5 text-[10px] font-semibold text-slate-400 shrink-0 whitespace-nowrap">구분 없음</span>:null;
+  const st=KPI_GROUP_STYLE[g.id];
+  if(mini) return <span className={`font-bold shrink-0 ${st.txt}`} title={`${g.name} (${g.points}점)`}>{g.no}</span>;
+  return <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold shrink-0 whitespace-nowrap ${st.chip}`} title={`${g.name} — 이 구분의 배점 합계 ${g.points}점`}>{g.no} {g.short}({g.points}점)</span>;
+}
+
 function initKpiApproval() {
   const r={};
   TARGETS.forEach(t=>{r[t.empNo]={status:"대기중",currentStageIdx:0,history:[]};});
@@ -866,10 +937,11 @@ function StatCard({icon,label,value,sub}) {
 }
 function Toast({message,onClose}) {
   if (!message) return null;
+  const warn=typeof message==="string"&&message.startsWith("⚠"); // "⚠"로 시작하면 경고(제출·저장이 막힘)로 표시
   return (
-    <div className="fixed right-5 top-5 z-50 flex max-w-sm items-start gap-3 rounded-2xl border border-slate-600 bg-slate-800 p-4 text-sm shadow-xl">
-      <span className="mt-0.5 text-green-500 text-base">✓</span>
-      <span className="flex-1">{message}</span>
+    <div className={`fixed right-5 top-5 z-50 flex max-w-sm items-start gap-3 rounded-2xl border ${warn?"border-amber-600/70":"border-slate-600"} bg-slate-800 p-4 text-sm shadow-xl`}>
+      <span className={`mt-0.5 text-base ${warn?"text-amber-400":"text-green-500"}`}>{warn?"⚠":"✓"}</span>
+      <span className="flex-1">{warn?message.replace(/^⚠️?\s*/,""):message}</span>
       <button onClick={onClose} className="text-slate-400 hover:text-slate-600">✕</button>
     </div>
   );
@@ -1787,12 +1859,12 @@ function PeerEvalView({currentUser,assignments,progressRows,setProgressRows,lead
                 const active=sel?.id===r.id;
                 return (
                   <button key={r.id} onClick={()=>setSelectedId(r.id)}
-                    className={`w-full rounded-2xl border p-3.5 text-left transition ${active?"border-green-700 bg-green-700 text-white":"border-green-100 bg-green-50 hover:border-green-700/50"}`}>
+                    className={`w-full rounded-2xl border p-3.5 text-left transition ${active?"border-green-700 bg-green-700 text-white":"border-green-700/50 bg-green-900/20 hover:border-green-600"}`}>
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-sm font-semibold">{t.name}</span>
                       <span className={`text-xs font-medium ${active?"text-green-200":"text-green-600"}`}>✓ 완료</span>
                     </div>
-                    <div className={`mt-1 text-xs ${active?"text-green-200":"text-green-700/70"}`}>{t.dept} · {r.stage}</div>
+                    <div className={`mt-1 text-xs ${active?"text-green-200":"text-green-400/80"}`}>{t.dept} · {r.stage}</div>
                   </button>
                 );
               })}
@@ -2410,7 +2482,7 @@ function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGr
     showToast("성장평가 항목이 추가되었습니다.");
   };
   return (
-    <div className="max-w-2xl mx-auto space-y-4">
+    <div className="max-w-5xl mx-auto space-y-4">
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-lg font-bold text-slate-100">성장평가 관리</h2>
@@ -2443,9 +2515,10 @@ function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGr
       </div>
       <div className="rounded-2xl border border-slate-700/50 bg-slate-800 p-5">
         <p className="text-xs font-semibold text-slate-400 mb-3">피평가자별 성장평가 현황</p>
+        <div className="overflow-x-auto">
         <table className="w-full text-sm">
           <thead className="bg-slate-900/60 text-xs text-slate-400">
-            <tr>{["이름","부서","선택 항목","서술","상태","점수","초기화"].map(h=><th key={h} className="px-3 py-2 text-left font-semibold">{h}</th>)}</tr>
+            <tr>{[["이름","whitespace-nowrap"],["부서","whitespace-nowrap"],["선택 항목","min-w-[120px]"],["서술","min-w-[280px] w-1/2"],["상태","whitespace-nowrap"],["점수","whitespace-nowrap"],["초기화","whitespace-nowrap"]].map(([h,c])=><th key={h} className={"px-3 py-2 text-left font-semibold "+c}>{h}</th>)}</tr>
           </thead>
           <tbody className="divide-y divide-slate-700/30">
             {activeTargets.map(t=>{
@@ -2454,18 +2527,18 @@ function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGr
               const dispStatus=isSelfIncomplete?"미완료":(gs.status||"미작성");
               const dispScore=isSelfIncomplete?0:gs.score;
               return (
-                <tr key={t.empNo} className="hover:bg-slate-700/30">
-                  <td className="px-3 py-2 font-medium text-slate-200">{t.name}</td>
-                  <td className="px-3 py-2 text-xs text-slate-400">{t.dept}</td>
-                  <td className="px-3 py-2 text-xs text-slate-300">{gs.optionTitle||<span className="text-slate-600">-</span>}</td>
-                  <td className="px-3 py-2 text-xs text-slate-300 max-w-xs"><div className="truncate" title={gs.description||""}>{gs.description||<span className="text-slate-600">-</span>}</div></td>
-                  <td className="px-3 py-2">
+                <tr key={t.empNo} className="hover:bg-slate-700/30 align-top">
+                  <td className="px-3 py-2.5 font-medium text-slate-200 whitespace-nowrap">{t.name}</td>
+                  <td className="px-3 py-2.5 text-xs text-slate-400 whitespace-nowrap">{t.dept}</td>
+                  <td className="px-3 py-2.5 text-xs text-slate-300 break-words">{gs.optionTitle||<span className="text-slate-600">-</span>}</td>
+                  <td className="px-3 py-2.5 text-xs text-slate-300 leading-relaxed"><div className="whitespace-pre-wrap" style={{overflowWrap:"anywhere"}}>{gs.description||<span className="text-slate-600">-</span>}</div></td>
+                  <td className="px-3 py-2.5 whitespace-nowrap">
                     <span className={"rounded-full px-2 py-0.5 text-[10px] font-semibold "+(isSelfIncomplete?"bg-red-900/40 text-red-400":dispStatus==="완료"?"bg-green-900/40 text-green-400":dispStatus==="제출됨"?"bg-blue-900/40 text-blue-400":"bg-slate-700/30 text-slate-500")}>
                       {dispStatus}
                     </span>
                   </td>
-                  <td className="px-3 py-2 text-center font-bold text-indigo-400">{dispScore!=null?dispScore+"/5":<span className="text-slate-600">-</span>}</td>
-                  <td className="px-3 py-2 text-center">
+                  <td className="px-3 py-2 text-center font-bold text-indigo-400 whitespace-nowrap">{dispScore!=null?dispScore+"/5":<span className="text-slate-600">-</span>}</td>
+                  <td className="px-3 py-2 text-center whitespace-nowrap">
                     <button
                       disabled={!gs.optionId&&!gs.status&&!gs.selfDiagStatus}
                       onClick={()=>{if(window.confirm(`${t.name}의 성장평가 설정을 초기화하시겠습니까?\n(선택 항목, 서술, 상태, 점수가 모두 삭제됩니다.)`)){setGrowthSelections(prev=>{const n={...prev};delete n[t.empNo];return n;});showToast(`${t.name}의 성장평가가 초기화되었습니다.`);}}}
@@ -2478,6 +2551,7 @@ function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGr
             })}
           </tbody>
         </table>
+        </div>
       </div>
     </div>
   );
@@ -2490,7 +2564,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
   evalType,kpiChain,setKpiChain,kpiApproval,kpiItems,achProgress,setAchProgress,achScores,achWeights,setAchWeights,
   achAssignments,setAchAssignments,finalWeights,setFinalWeights,essayAnswers,
   growthOptions,setGrowthOptions,growthSelections,setGrowthSelections,
-  kpiTemplate,setKpiTemplate,contributions,setContributions}) {
+  kpiStructure,setKpiStructure,setKpiApproval,contributions,setContributions}) {
 
   const [tab,setTab] = useState("employees");
   const [search,setSearch] = useState("");
@@ -2530,6 +2604,36 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
   const [achResultDetail,setAchResultDetail] = useState(null); // empNo of expanded detail row
   const [draftAchWeights,setDraftAchWeights] = useState(achWeights);
   const [achWDirty,setAchWDirty] = useState(false);
+  // KPI 구성 설정(① 연계과제 / ② 핵심과제 배점·항목 수) — 저장 버튼을 눌러야 반영
+  const kpiGroupsNow=getKpiGroups(kpiStructure);
+  const [kpiStructDraft,setKpiStructDraft] = useState(()=>getKpiGroups(kpiStructure));
+  const [kpiStructDirty,setKpiStructDirty] = useState(false);
+  useEffect(()=>{ if(!kpiStructDirty) setKpiStructDraft(getKpiGroups(kpiStructure)); },[kpiStructure]);
+  const updKpiStruct=(id,patch)=>{setKpiStructDraft(p=>p.map(g=>g.id===id?{...g,...patch}:g));setKpiStructDirty(true);};
+  const saveKpiStruct=()=>{
+    const errs=checkKpiGroupsConfig(kpiStructDraft);
+    if(errs.length){showToast("⚠ 저장할 수 없습니다. "+errs[0]);return;}
+    const v={groups:kpiStructDraft.map(g=>({id:g.id,points:g.points,count:g.count,guide:String(g.guide||"")}))};
+    setKpiStructure(v);
+    try{localStorage.setItem("hr_kpi_structure",JSON.stringify(v));}catch(e){}
+    setKpiStructDirty(false);
+    showToast("KPI 구성 설정이 저장되었습니다.");
+  };
+  // 예전 방식·기준과 다른 KPI를 '반려(재작성 요청)'로 되돌린다. 작성 내용(KPI 항목)은 그대로 두고 상태만 바꾼다.
+  const requestKpiRewrite=(t)=>{
+    setConfirmModal({
+      message:`${t.name}의 KPI를 '반려(재작성 요청)' 상태로 되돌리시겠습니까?\n\n· 작성한 KPI 내용은 지워지지 않습니다.\n· 본인이 새 KPI 구성에 맞게 고쳐서 다시 제출해야 하고, 컨펌도 처음부터 다시 진행됩니다.`,
+      onConfirm:()=>{
+        const basis=kpiGroupsNow.filter(g=>g.count>0).map(g=>`${g.name} ${g.points}점(${g.count}개)`).join(" + ");
+        setKpiApproval(p=>{
+          const cur=p[t.empNo]||{status:"대기중",currentStageIdx:0,history:[]};
+          return {...p,[t.empNo]:{...cur,status:"반려",currentStageIdx:0,
+            history:[...(cur.history||[]),{stageIdx:-1,actor:"admin",action:"반려",comment:`KPI 구성 기준 변경에 따른 재작성 요청 — ${basis}에 맞게 다시 작성해 주세요.`,ts:new Date().toLocaleDateString()}]}};
+        });
+        showToast(`${t.name}에게 KPI 재작성을 요청했습니다.`);
+      }
+    });
+  };
   const getDAW=(empNo)=>draftAchWeights[empNo]!==undefined?draftAchWeights[empNo]:{...ACH_WEIGHTS_DEFAULT};
   const updateDAW=(empNo,stage,val)=>{setDraftAchWeights(p=>({...p,[empNo]:{...getDAW(empNo),[stage]:Number(val)}}));setAchWDirty(true);};
   const getAchWSum=(empNo)=>Object.values(getDAW(empNo)).reduce((a,b)=>a+Number(b),0);
@@ -2793,7 +2897,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
 
         {/* ── 업적평가 관리자 뷰 ── */}
         {evalType==="업적"&&(()=>{
-          const achTabs=[["achDashboard","✅ KPI 설정 현황"],["achProgress","📊 진행현황"],["kpiChainConfig","🔗 KPI 컨펌체인"],["kpiTemplate","📐 KPI 항목 설정"],["kpiManage","📋 KPI 관리"],["growthAdmin","🌱 성장평가 관리"],["achMatching","👤 평가자 매칭"],["achResults","📋 업적 결과"]];
+          const achTabs=[["achDashboard","✅ KPI 설정 현황"],["achProgress","📊 진행현황"],["kpiChainConfig","🔗 KPI 컨펌체인"],["kpiStructure","📐 KPI 구성 설정"],["kpiManage","📋 KPI 관리"],["growthAdmin","🌱 성장평가 관리"],["achMatching","👤 평가자 매칭"],["achResults","📋 업적 결과"]];
           return (
             <div className="flex flex-1 flex-col overflow-hidden">
               <div className="border-b border-slate-700 bg-slate-800 px-6 py-3 flex items-center gap-2 flex-wrap">
@@ -2822,10 +2926,14 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                       ))}
                     </div>
                     <div className="rounded-2xl border border-slate-700/50 bg-slate-800 overflow-hidden shadow-xl">
-                      <div className="px-5 py-3 border-b border-slate-700/50 font-bold text-sm">KPI 설정 현황</div>
+                      <div className="px-5 py-3 border-b border-slate-700/50">
+                        <div className="font-bold text-sm">KPI 설정 현황</div>
+                        <p className="text-[11px] text-slate-400 mt-1">현재 KPI 구성 기준: {kpiGroupsNow.filter(g=>g.count>0).map(g=>`${g.no} ${g.name} ${g.points}점(${g.count}개)`).join(" + ")}. 기준과 다르게 이미 제출·확정된 KPI는 [재작성 요청]으로 본인에게 되돌릴 수 있습니다(작성 내용은 그대로 유지).</p>
+                      </div>
+                      <div className="overflow-x-auto">
                       <table className="w-full text-sm">
                         <thead className="bg-slate-50 text-xs text-slate-500">
-                          <tr>{["피평가자","부서/직위","KPI상태","컨펌단계","KPI수","배점합계","업적평가"].map(h=><th key={h} className="px-4 py-3 text-left font-semibold">{h}</th>)}</tr>
+                          <tr>{["피평가자","부서/직위","KPI상태","컨펌단계","KPI수","배점합계","구성 기준","업적평가","재작성 요청"].map(h=><th key={h} className="px-4 py-3 text-left font-semibold whitespace-nowrap">{h}</th>)}</tr>
                         </thead>
                         <tbody className="divide-y divide-slate-50">
                           {activeTargets.map(t=>{
@@ -2833,6 +2941,11 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                             const items2=kpiItems[t.empNo]||[];
                             const achSD=getAchRow(achProgress,t.empNo,"자기진단");
                             const achStatus=!isKpiConfirmed(kpiApproval,t.empNo)?"KPI미확정":!isAchSelfDiagDone(achProgress,t.empNo)?"자기진단대기":"평가진행중";
+                            const form=getKpiFormState(items2,kpiGroupsNow);
+                            const formErrs=form==="mismatch"?checkKpiItems(items2,kpiGroupsNow):[];
+                            const sentIn=["제출됨","컨펌중","확정"].includes(appr.status);
+                            const offForm=form==="legacy"||form==="mismatch";
+                            const achStarted=isAchSelfDiagDone(achProgress,t.empNo)||ACH_EVAL_STAGES.some(s=>(getAchRow(achProgress,t.empNo,s)?.completedBy||[]).length>0);
                             return (
                               <tr key={t.empNo} className="hover:bg-slate-700">
                                 <td className="px-4 py-3 font-medium">{t.name}</td>
@@ -2840,13 +2953,27 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                                 <td className="px-4 py-3"><span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${appr.status==="확정"?"bg-green-900/40 text-green-400":appr.status==="반려"?"bg-red-900/40 text-red-400":appr.status==="대기중"?"bg-slate-700/50 text-slate-400":"bg-blue-900/40 text-blue-400"}`}>{appr.status}</span></td>
                                 <td className="px-4 py-3 text-xs text-slate-500">{appr.status==="확정"?"완료":KPI_CONFIRM_STAGES[appr.currentStageIdx]||"-"}</td>
                                 <td className="px-4 py-3 text-xs">{items2.length}개</td>
-                                <td className="px-4 py-3 text-xs">{items2.reduce((a,i)=>a+i.weight,0)}점</td>
+                                <td className="px-4 py-3 text-xs">{items2.reduce((a,i)=>a+(Number(i.weight)||0),0)}점</td>
+                                <td className="px-4 py-3 text-xs whitespace-nowrap">
+                                  {form==="none"?<span className="text-slate-500">-</span>
+                                    :!sentIn?(form==="legacy"?<span className="rounded-full bg-amber-900/40 px-2 py-0.5 text-[11px] font-semibold text-amber-400" title="예전 방식으로 작성 중 — 본인이 KPI 화면을 열면 새 구성 칸으로 옮겨집니다">이전 형식(작성중)</span>:<span className="text-[11px] text-slate-400">작성 중</span>)
+                                    :form==="ok"?<span className="rounded-full bg-green-900/40 px-2 py-0.5 text-[11px] font-semibold text-green-400">✓ 충족</span>
+                                    :form==="legacy"?<span className="rounded-full bg-amber-900/40 px-2 py-0.5 text-[11px] font-semibold text-amber-400" title="구분(연계/핵심) 없이 예전 방식으로 제출된 KPI">이전 형식</span>
+                                    :<span className="rounded-full bg-red-900/40 px-2 py-0.5 text-[11px] font-semibold text-red-400" title={formErrs.join("\n")}>기준 불일치</span>}
+                                </td>
                                 <td className="px-4 py-3 text-xs text-slate-500">{achStatus}</td>
+                                <td className="px-4 py-3 text-xs whitespace-nowrap">
+                                  {sentIn&&offForm&&!achStarted?(
+                                    <button onClick={()=>requestKpiRewrite(t)} className="rounded-lg bg-amber-900/30 px-2.5 py-1 text-xs font-semibold text-amber-400 hover:bg-amber-900/60 hover:text-amber-300 transition">재작성 요청</button>
+                                  ):sentIn&&offForm?<span className="text-[11px] text-slate-500" title="업적 자기진단·평가가 이미 진행되어 되돌릴 수 없습니다.">평가 진행 중</span>
+                                  :<span className="text-slate-600">-</span>}
+                                </td>
                               </tr>
                             );
                           })}
                         </tbody>
                       </table>
+                      </div>
                     </div>
                   </div>
                 )}
@@ -3012,21 +3139,23 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                         <div key={t.empNo} className="rounded-2xl border border-slate-700/50 bg-slate-800 overflow-hidden shadow-xl">
                           <div className="px-5 py-3 border-b border-slate-700/50 font-bold text-sm flex items-center justify-between">
                             <span>{t.name} <span className="text-xs text-slate-400 font-normal">{t.dept}·{t.title}</span></span>
-                            <span className="text-xs text-slate-400">{items2.length}개 / {items2.reduce((a,i)=>a+i.weight,0)}점</span>
+                            <span className="text-xs text-slate-400 flex items-center gap-2">{(()=>{const f=getKpiFormState(items2,kpiGroupsNow);return f==="legacy"?<span className="rounded-full bg-amber-900/40 px-2 py-0.5 text-[10px] font-semibold text-amber-400">이전 형식</span>:f==="mismatch"?<span className="rounded-full bg-red-900/40 px-2 py-0.5 text-[10px] font-semibold text-red-400">기준 불일치</span>:null;})()}{items2.length}개 / {items2.reduce((a,i)=>a+(Number(i.weight)||0),0)}점</span>
                           </div>
                           {items2.length===0?(
                             <div className="px-5 py-4 text-sm text-slate-500">설정된 KPI가 없습니다.</div>
                           ):(
+                          <div className="overflow-x-auto">
                           <table className="w-full text-sm">
                             <thead className="bg-slate-900/60 text-xs text-slate-400">
-                              <tr>{["KPI 항목","배점","서술","자기진단","1차평가","2차평가","3차평가"].map(h=><th key={h} className="px-4 py-2 text-left font-semibold">{h}</th>)}</tr>
+                              <tr>{["구분","KPI 항목","배점","서술","자기진단","1차평가","2차평가","3차평가"].map(h=><th key={h} className="px-4 py-2 text-left font-semibold whitespace-nowrap">{h}</th>)}</tr>
                             </thead>
                             <tbody className="divide-y divide-slate-700/30">
                               {items2.map(item=>(
-                                <tr key={item.id}>
-                                  <td className="px-4 py-2 text-slate-200 font-medium">{item.title}</td>
-                                  <td className="px-4 py-2 text-xs text-slate-400">{item.weight}점</td>
-                                  <td className="px-4 py-2 text-xs text-slate-400 max-w-xs"><div className="truncate" title={item.desc||""}>{item.desc||"-"}</div></td>
+                                <tr key={item.id} className="align-top">
+                                  <td className="px-4 py-2"><KpiCatBadge cat={item.cat} groups={kpiGroupsNow} showNone/></td>
+                                  <td className="px-4 py-2 text-slate-200 font-medium break-words">{item.title}</td>
+                                  <td className="px-4 py-2 text-xs text-slate-400 whitespace-nowrap">{item.weight}점</td>
+                                  <td className="px-4 py-2 text-xs text-slate-400 min-w-[220px]"><div className="whitespace-pre-wrap" style={{overflowWrap:"anywhere"}}>{item.desc||"-"}</div></td>
                                   {["자기진단","1차평가","2차평가","3차평가"].map(stage=>{
                                     const v=getAvg(item.id,stage);
                                     return <td key={stage} className="px-4 py-2 text-xs text-slate-300">{v!=null?v:"-"}</td>;
@@ -3035,6 +3164,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                               ))}
                             </tbody>
                           </table>
+                          </div>
                           )}
                         </div>
                       );
@@ -3116,49 +3246,65 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                   <GrowthAdminPanel growthOptions={growthOptions} setGrowthOptions={setGrowthOptions}
                     growthSelections={growthSelections} setGrowthSelections={setGrowthSelections} activeTargets={activeTargets} showToast={showToast}/>
                 )}
-                {achAdminTab==="kpiTemplate"&&(
-                  <div className="flex-1 overflow-y-auto p-6">
+                {achAdminTab==="kpiStructure"&&(()=>{
+                  const sum=kpiStructDraft.reduce((a,g)=>a+(Number(g.points)||0),0);
+                  const errs=checkKpiGroupsConfig(kpiStructDraft);
+                  const formCnt={ok:0,legacy:0,mismatch:0};
+                  activeTargets.forEach(t=>{const f=getKpiFormState(kpiItems[t.empNo]||[],kpiGroupsNow);if(formCnt[f]!=null)formCnt[f]++;});
+                  const numCls="h-9 w-20 rounded-xl border border-slate-600 bg-slate-700 text-slate-100 text-center text-sm font-bold focus:outline-none focus:border-indigo-500";
+                  return (
                     <div className="max-w-3xl mx-auto space-y-4">
-                      <div className="flex items-center justify-between">
-                        <h2 className="text-lg font-bold text-slate-100">📐 KPI 항목 설정</h2>
-                        <p className="text-xs text-slate-400">피평가자가 입력할 KPI 항목 구조를 설정합니다.</p>
+                      <div className="flex items-start justify-between gap-3 flex-wrap">
+                        <div>
+                          <h2 className="text-lg font-bold text-slate-100">📐 KPI 구성 설정</h2>
+                          <p className="text-xs text-slate-400 mt-1">피평가자가 KPI를 작성할 때 적용되는 구분별 배점과 항목 수를 정합니다. (업적평가 KPI 100점 만점 · 성장평가 가산점 5점은 별도)</p>
+                          {kpiStructDirty&&<p className="mt-1 text-xs text-amber-500 font-medium">● 저장하지 않은 변경사항이 있습니다</p>}
+                        </div>
+                        <div className="flex gap-2">
+                          <Btn onClick={()=>{setKpiStructDraft(getKpiGroups(null));setKpiStructDirty(true);}}>기본값으로</Btn>
+                          <Btn primary onClick={saveKpiStruct}>💾 저장</Btn>
+                        </div>
                       </div>
-                      <div className="rounded-2xl border border-slate-700/50 bg-slate-800 p-5 space-y-3">
-                        {(kpiTemplate.items||[]).map((item,idx)=>(
-                          <div key={idx} className="flex gap-2 items-start bg-slate-900/40 rounded-xl p-3">
-                            <div className="flex-shrink-0 w-6 h-6 rounded-full bg-indigo-600 text-white text-xs flex items-center justify-center font-bold mt-1">{idx+1}</div>
-                            <div className="flex-1 space-y-2">
-                              <div className="flex gap-2 items-center">
-                                <span className="text-xs text-slate-400 w-12">배점</span>
-                                <input type="number" min="1" max="100" value={item.weight}
-                                  onChange={e=>{const w=Number(e.target.value)||0;setKpiTemplate(p=>{const arr=[...p.items];arr[idx]={...arr[idx],weight:w};return{items:arr};});}}
-                                  className="w-20 bg-slate-700 text-white text-xs rounded-lg px-2 py-1 border border-slate-600"/>
-                                <span className="text-xs text-slate-400">점</span>
-                                <span className="text-xs text-slate-500 ml-2">합계: {(kpiTemplate.items||[]).reduce((s,i)=>s+i.weight,0)}점</span>
-                              </div>
-                              <div className="flex gap-2 items-start">
-                                <span className="text-xs text-slate-400 w-12 mt-1">안내문구</span>
-                                <textarea value={item.hint||""}
-                                  onChange={e=>{const h=e.target.value;setKpiTemplate(p=>{const arr=[...p.items];arr[idx]={...arr[idx],hint:h};return{items:arr};});}}
-                                  placeholder="피평가자에게 보여줄 작성 안내를 입력하세요."
-                                  className="flex-1 bg-slate-700 text-white text-xs rounded-lg px-2 py-1 border border-slate-600 resize-none h-14"/>
-                              </div>
+                      {kpiStructDraft.map(g=>{
+                        const st=KPI_GROUP_STYLE[g.id];
+                        return (
+                          <div key={g.id} className={`rounded-2xl border border-slate-700/50 border-l-4 ${st.bar} bg-slate-800 p-5 space-y-3`}>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className={`text-base font-bold ${st.head}`}>{g.no} {g.name}</span>
+                              <KpiCatBadge cat={g.id} groups={kpiStructDraft}/>
+                              <span className="text-[11px] text-slate-500">← 피평가자 화면에 이렇게 표시됩니다</span>
                             </div>
-                            <button onClick={()=>setKpiTemplate(p=>({items:p.items.filter((_,i)=>i!==idx)}))}
-                              className="text-slate-500 hover:text-red-400 text-xs px-2 py-1 transition">✕</button>
+                            <div className="flex items-center gap-4 flex-wrap">
+                              <label className="flex items-center gap-2 text-xs text-slate-400">배점
+                                <input type="number" min={0} max={100} step={1} value={g.points}
+                                  onChange={e=>updKpiStruct(g.id,{points:Math.max(0,Math.min(100,Math.floor(Number(e.target.value)||0)))})} className={numCls}/>점
+                              </label>
+                              <label className="flex items-center gap-2 text-xs text-slate-400">항목 수
+                                <input type="number" min={0} max={10} step={1} value={g.count}
+                                  onChange={e=>updKpiStruct(g.id,{count:Math.max(0,Math.min(10,Math.floor(Number(e.target.value)||0)))})} className={numCls}/>개
+                              </label>
+                              <span className="text-[11px] text-slate-500">{g.count===0?"이 구분은 사용하지 않습니다 (배점 0점).":g.count===1?`항목 1개 · 배점 ${g.points}점이 자동으로 들어갑니다.`:`항목 ${g.count}개 · 피평가자가 ${g.points}점을 항목별로 자유롭게 나눕니다.`}</span>
+                            </div>
+                            <div>
+                              <div className="text-xs text-slate-400 mb-1">안내 문구 <span className="text-slate-500">(피평가자 KPI 화면의 이 구분 위에 표시)</span></div>
+                              <textarea value={g.guide} onChange={e=>updKpiStruct(g.id,{guide:e.target.value})} rows={2}
+                                className="w-full rounded-xl border border-slate-600 bg-slate-700 text-slate-100 px-3 py-2 text-sm resize-y focus:outline-none focus:border-indigo-500"/>
+                            </div>
                           </div>
-                        ))}
-                        <button onClick={()=>setKpiTemplate(p=>({items:[...p.items,{weight:10,hint:""}]}))}
-                          className="w-full rounded-xl border border-dashed border-slate-600 text-slate-400 hover:text-slate-200 hover:border-slate-400 text-xs py-2 transition">
-                          + 항목 추가
-                        </button>
+                        );
+                      })}
+                      <div className={`rounded-xl border px-4 py-3 text-sm font-semibold ${errs.length?"border-red-700/50 bg-red-900/20 text-red-400":"border-green-700/50 bg-green-900/20 text-green-400"}`}>
+                        배점 합계 {sum} / 100점 {errs.length?"":"✓"}
+                        {errs.length>0&&<ul className="mt-1 text-xs font-normal list-disc pl-5 space-y-0.5">{errs.map(e=><li key={e}>{e}</li>)}</ul>}
                       </div>
-                      {(kpiTemplate.items||[]).length>0&&(
-                        <p className="text-xs text-slate-500">* 저장은 자동으로 됩니다. 피평가자가 KPI 설정 시 이 항목 구조대로 입력합니다.</p>
-                      )}
+                      <div className="rounded-xl border border-slate-700/50 bg-slate-900/40 px-4 py-3 text-xs text-slate-400 space-y-1 leading-relaxed">
+                        <p>· 저장 후 피평가자가 KPI 화면을 새로 열면(새로고침) 바뀐 구성이 적용됩니다. 이미 제출·확정된 KPI 내용은 바뀌지 않습니다.</p>
+                        <p>· 피평가자는 구분별 합계 안에서 항목별 배점을 자유롭게 정하고(항목당 1점 이상), 구분별 합계가 맞아야 KPI를 제출할 수 있습니다.</p>
+                        <p>· 저장된 기준으로 본 현재 KPI: 충족 {formCnt.ok}명 · 이전 형식 {formCnt.legacy}명 · 기준 불일치 {formCnt.mismatch}명 — 'KPI 설정 현황' 탭에서 이미 제출·확정된 KPI를 [재작성 요청]으로 되돌릴 수 있습니다.</p>
+                      </div>
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
                 {achAdminTab==="achResults"&&(()=>{
                   const achBiasAdj=computeAchievementBiasAdj(achScores,achProgress,kpiItems,activeTargets);
                   const achRows=activeTargets.map(t=>{
@@ -3264,7 +3410,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                                                   const v=achScores[SKA(r.t.empNo,st,ev,item.id)];
                                                   return (
                                                     <div key={item.id} className="rounded-lg bg-slate-900/50 px-2 py-1.5 text-[11px]">
-                                                      <div className="text-slate-400 truncate" title={item.title}>{item.title}</div>
+                                                      <div className="text-slate-400 truncate" title={item.title}><KpiCatBadge cat={item.cat} groups={kpiGroupsNow} mini/> {item.title}</div>
                                                       <div className="font-bold text-slate-200">{v!=null?v:"-"}<span className="text-slate-500 font-normal">/{item.weight}</span></div>
                                                     </div>
                                                   );
@@ -4287,26 +4433,42 @@ function FinalResultsDashboard(props) {
   );
 }
 
-function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApproval,kpiChain,showToast,growthOptions,growthSelections,setGrowthSelections,kpiTemplate}) {
+function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApproval,kpiChain,showToast,growthOptions,growthSelections,setGrowthSelections,kpiStructure}) {
   const empNo=currentUser.empNo;
   const approval=kpiApproval[empNo]||{status:"대기중",currentStageIdx:0,history:[]};
-  const tplItems=(kpiTemplate&&kpiTemplate.items&&kpiTemplate.items.length>0)?kpiTemplate.items:null;
-  const initDraft=()=>{
-    if(tplItems){
-      const saved=kpiItems[empNo]||[];
-      return tplItems.map((t,i)=>({id:`kpi-${empNo}-tpl-${i}`,title:saved[i]?.title||"",weight:t.weight,desc:saved[i]?.desc||"",hint:t.hint||""}));
-    }
-    return (kpiItems[empNo]||[]).map(i=>({...i}));
+  const groups=getKpiGroups(kpiStructure);
+  const activeGroups=groups.filter(g=>g.count>0);
+  const totalPoints=activeGroups.reduce((a,g)=>a+g.points,0);
+  // 저장된 KPI를 구분(① 연계과제 / ② 핵심과제)별 칸에 배치한다. 구분이 없는 예전 항목은 앞에서부터 빈 칸에 순서대로 넣는다.
+  // (화면에서만 옮겨 보여주고, 본인이 임시저장·제출해야 서버에 반영된다)
+  const layoutDraft=()=>{
+    const stamp=Date.now().toString(36);
+    let seq=0;
+    const blank=g=>({id:`kpi-${empNo}-${stamp}${(seq++).toString(36)}`,title:"",weight:0,desc:"",cat:g.id});
+    const saved=(kpiItems[empNo]||[]).filter(Boolean).map(i=>({...i,weight:Number(i.weight)||0}));
+    const byGroup={}; activeGroups.forEach(g=>{byGroup[g.id]=[];});
+    const loose=[];
+    saved.forEach(i=>{ if(byGroup[i.cat]) byGroup[i.cat].push(i); else loose.push(i); });
+    const moved=loose.length>0;
+    activeGroups.forEach(g=>{ while(byGroup[g.id].length<g.count&&loose.length) byGroup[g.id].push({...loose.shift(),cat:g.id}); });
+    if(loose.length&&activeGroups.length){ const last=activeGroups[activeGroups.length-1]; loose.forEach(i=>byGroup[last.id].push({...i,cat:last.id})); }
+    const out=[];
+    activeGroups.forEach(g=>{
+      while(byGroup[g.id].length<g.count) byGroup[g.id].push(blank(g));
+      const one=g.count===1&&byGroup[g.id].length===1;   // 항목이 하나뿐인 구분은 배점 자동
+      byGroup[g.id].forEach(i=>out.push(one?{...i,weight:g.points}:i));
+    });
+    return {items:out,moved};
   };
-  const [draft,setDraft]=useState(initDraft);
-  const [editingId,setEditingId]=useState(null);
-  const [editForm,setEditForm]=useState({title:"",weight:10,desc:""});
-  const [addForm,setAddForm]=useState({title:"",weight:10,desc:""});
-  const [showAddForm,setShowAddForm]=useState(false);
-  const totalW=draft.reduce((a,i)=>a+Number(i.weight||0),0);
+  const [layout0]=useState(layoutDraft);
+  const [draft,setDraft]=useState(layout0.items);
   const canEdit=["대기중","작성중","반려"].includes(approval.status);
   const isSubmitted=["제출됨","컨펌중"].includes(approval.status);
   const isConfirmed=approval.status==="확정";
+  const viewItems=canEdit?draft:(kpiItems[empNo]||[]).filter(Boolean);   // 제출·확정 후에는 저장된 내용 그대로
+  const viewLegacy=!canEdit&&viewItems.length>0&&!viewItems.some(i=>i.cat);
+  const totalW=viewItems.reduce((a,i)=>a+(Number(i.weight)||0),0);
+  const draftErrs=canEdit?checkKpiItems(draft,groups):[];
   const chainStages=["피평가자 제출",...KPI_CONFIRM_STAGES,"확정"];
   const currentChainIdx=isConfirmed?chainStages.length-1:
     ["대기중","작성중","반려"].includes(approval.status)?0:
@@ -4314,31 +4476,19 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
   const lastRejection=approval.history?.filter(h=>h.action==="반려").slice(-1)[0];
   const chainEvs=(kpiChain[empNo]||{})[KPI_CONFIRM_STAGES[approval.currentStageIdx]||""]||[];
 
-  const startEdit=item=>{setEditingId(item.id);setEditForm({title:item.title,weight:item.weight,desc:item.desc||""}); };
-  const saveEdit=id=>{
-    const w=Number(editForm.weight);
-    const others=draft.filter(i=>i.id!==id).reduce((a,i)=>a+Number(i.weight||0),0);
-    if(!editForm.title.trim()){showToast("KPI 항목명을 입력하세요.");return;}
-    if(w<1||w>30){showToast("배점은 1~30점 범위여야 합니다.");return;}
-    if(others+w>100){showToast("배점 합계가 100점을 초과합니다.");return;}
-    setDraft(p=>p.map(i=>i.id===id?{...i,title:editForm.title,weight:w,desc:editForm.desc}:i));
-    setEditingId(null);
-  };
-  const addItem=()=>{
-    const w=Number(addForm.weight);
-    if(!addForm.title.trim()){showToast("KPI 항목명을 입력하세요.");return;}
-    if(w<1||w>30){showToast("배점은 1~30점 범위여야 합니다.");return;}
-    if(totalW+w>100){showToast("배점 합계가 100점을 초과합니다.");return;}
-    setDraft(p=>[...p,{id:`kpi-${empNo}-${Date.now()}`,title:addForm.title,weight:w,desc:addForm.desc}]);
-    setAddForm({title:"",weight:10,desc:""});setShowAddForm(false);
-  };
+  const upd=(id,patch)=>setDraft(p=>p.map(i=>i.id===id?{...i,...patch}:i));
   const removeItem=id=>setDraft(p=>p.filter(i=>i.id!==id));
+  const cleanItems=list=>list.map(i=>{const o={id:i.id,title:String(i.title||"").trim(),weight:Number(i.weight)||0,desc:String(i.desc||"").trim()};if(i.cat)o.cat=i.cat;return o;});
+  const tempSave=()=>{
+    // 아무것도 안 쓴 빈 칸은 저장하지 않는다 (다시 열면 빈 칸으로 다시 보인다)
+    const keep=draft.filter(i=>{const g=activeGroups.find(x=>x.id===i.cat);return String(i.title||"").trim()||String(i.desc||"").trim()||(g&&g.count>1&&Number(i.weight)>0);});
+    setKpiItems(p=>({...p,[empNo]:cleanItems(keep)}));
+    showToast("임시저장되었습니다.");
+  };
   const submit=()=>{
-    const expectedW=tplItems?tplItems.reduce((s,t)=>s+t.weight,0):100;
-    if(totalW!==expectedW){showToast(`배점 합계가 ${expectedW}점이어야 합니다.`);return;}
-    if(draft.length===0){showToast("KPI 항목을 1개 이상 추가하세요.");return;}
-    if(tplItems&&draft.some(i=>!i.title.trim())){showToast("모든 KPI 항목명을 입력하세요.");return;}
-    setKpiItems(p=>({...p,[empNo]:draft}));
+    const errs=checkKpiItems(draft,groups);
+    if(errs.length){showToast("⚠ 제출할 수 없습니다. "+errs[0]);return;}
+    setKpiItems(p=>({...p,[empNo]:cleanItems(draft)}));
     setKpiApproval(p=>({...p,[empNo]:{...p[empNo],status:"제출됨",currentStageIdx:0,
       history:[...(p[empNo]?.history||[]),{stageIdx:-1,actor:empNo,action:"제출",comment:"",ts:new Date().toLocaleDateString()}]}}));
     showToast("KPI가 제출되었습니다.");
@@ -4359,10 +4509,18 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
             </div>
             <div className="mt-4 flex items-center gap-3">
               <div className="flex-1 h-2 rounded-full bg-white/20 overflow-hidden">
-                <div className="h-full rounded-full bg-slate-800 transition-all" style={{width:`${Math.min(totalW,100)}%`}}/>
+                <div className={`h-full rounded-full transition-all ${totalW===totalPoints?"bg-green-400":"bg-white/70"}`} style={{width:`${Math.min(100,totalPoints?totalW/totalPoints*100:0)}%`}}/>
               </div>
-              <span className={`text-sm font-bold ${totalW===100?"text-green-400":totalW>100?"text-red-400":"text-white"}`}>{totalW}/100점</span>
+              <span className={`text-sm font-bold ${totalW===totalPoints?"text-green-400":totalW>totalPoints?"text-red-400":"text-white"}`}>{totalW}/{totalPoints}점</span>
             </div>
+            {!viewLegacy&&(
+              <div className="mt-3 flex flex-wrap gap-2">
+                {activeGroups.map(g=>{
+                  const s=viewItems.filter(i=>i.cat===g.id).reduce((a,i)=>a+(Number(i.weight)||0),0);
+                  return <span key={g.id} className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${KPI_GROUP_STYLE[g.id].chip}`}>{g.no} {g.name} {s}/{g.points}점 · {g.count}개</span>;
+                })}
+              </div>
+            )}
           </div>
           <div className="bg-white/10 px-6 py-3">
             <div className="flex items-center overflow-x-auto">
@@ -4425,77 +4583,109 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
             <div><p className="text-sm font-semibold text-green-800">KPI 확정 완료</p><p className="text-xs text-green-600 mt-0.5">업적평가 탭 자기진단에서 업적 자기진단을 진행하세요.</p></div>
           </div>
         )}
-        {/* KPI 항목 */}
-        <div className="rounded-2xl border border-slate-700/50 bg-slate-800 shadow-sm overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-700/50 flex items-center justify-between">
-            <div>
+        {/* KPI 항목 — 구분(① 사업계획 연계 과제 / ② 핵심 추진과제)별 칸 */}
+        {canEdit&&layout0.moved&&(
+          <div className="rounded-2xl border border-amber-700/50 bg-amber-900/20 px-4 py-3 text-xs text-amber-300 leading-relaxed">
+            예전 방식으로 작성해 둔 KPI를 새 구성(① 사업계획 연계 과제 / ② 핵심 추진과제)에 맞춰 순서대로 옮겨 놓았습니다.
+            과제가 알맞은 구분에 들어갔는지, 배점이 맞는지 확인한 뒤 임시저장 또는 제출하세요.
+          </div>
+        )}
+        {viewLegacy?(
+          <div className="rounded-2xl border border-slate-700/50 bg-slate-800 shadow-sm overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-700/50">
               <h3 className="text-base font-bold text-slate-200">KPI 항목</h3>
-              {tplItems?<p className="text-[11px] text-amber-400 mt-0.5">📐 관리자 설정 {tplItems.length}개 항목 · 합계 {tplItems.reduce((s,t)=>s+t.weight,0)}점</p>:<p className="text-[11px] text-slate-400 mt-0.5">항목별 최대 배점 30점 · 전체 합계 100점 필수</p>}
+              <p className="text-[11px] text-amber-400 mt-0.5">예전 방식(구분 없음)으로 제출된 KPI입니다. 새 구성으로 다시 작성해야 하면 컨펌권자나 관리자가 반려(재작성 요청)합니다.</p>
             </div>
-            {!tplItems&&canEdit&&<Btn sm onClick={()=>setShowAddForm(p=>!p)}>+ 항목 추가</Btn>}
-          </div>
-          <div className="divide-y divide-slate-50">
-            {draft.length===0&&<div className="py-10 text-center text-slate-400"><div className="text-3xl mb-2">📝</div><p className="text-sm">KPI 항목을 추가하세요</p></div>}
-            {draft.map((item,idx)=>
-              editingId===item.id&&canEdit?(
-                <div key={item.id} className="p-4 bg-indigo-50 border-l-4 border-indigo-400">
-                  <div className="text-xs font-semibold text-indigo-600 mb-3">KPI 수정 중 (최대 30점)</div>
-                  <div className="grid gap-3 md:grid-cols-[1fr_120px]">
-                    <input value={editForm.title} onChange={e=>setEditForm(p=>({...p,title:e.target.value}))}
-                      placeholder="KPI 항목명" className="h-9 rounded-xl border border-indigo-700/50 px-3 text-sm focus:outline-none focus:border-indigo-400 bg-slate-800"/>
-                    <div className="flex items-center gap-1">
-                      <input type="number" min={1} max={30} value={editForm.weight} onChange={e=>setEditForm(p=>({...p,weight:Math.min(30,Math.max(1,Number(e.target.value)))}))}
-                        className="h-9 w-16 rounded-xl border border-indigo-700/50 text-center text-sm font-bold focus:outline-none bg-slate-800"/>
-                      <span className="text-xs text-slate-500">/ 30점</span>
-                    </div>
-                  </div>
-                  <input value={editForm.desc} onChange={e=>setEditForm(p=>({...p,desc:e.target.value}))}
-                    placeholder="설명 (선택)" className="mt-2 h-9 w-full rounded-xl border border-indigo-700/50 px-3 text-sm focus:outline-none bg-slate-800"/>
-                  <div className="mt-3 flex gap-2 justify-end"><Btn sm onClick={()=>setEditingId(null)}>취소</Btn><Btn sm primary onClick={()=>saveEdit(item.id)}>저장</Btn></div>
-                </div>
-              ):(
-                <div key={item.id} className="flex items-center gap-4 px-5 py-4 group hover:bg-slate-700 transition">
-                  <div className="w-8 h-8 rounded-full bg-indigo-900/40 text-indigo-400 flex items-center justify-center text-xs font-bold shrink-0">{idx+1}</div>
+            <div className="divide-y divide-slate-700/40">
+              {viewItems.map((item,idx)=>(
+                <div key={item.id||idx} className="flex items-start gap-4 px-5 py-4">
+                  <div className="w-7 h-7 rounded-full bg-slate-700 text-slate-300 flex items-center justify-center text-xs font-bold shrink-0">{idx+1}</div>
                   <div className="flex-1 min-w-0">
-                    <div className="text-sm font-semibold text-slate-200">{item.title}</div>
-                    {item.desc&&<div className="text-xs text-slate-400 mt-0.5 truncate">{item.desc}</div>}
+                    <div className="text-sm font-semibold text-slate-200 break-words">{item.title}</div>
+                    {item.desc&&<div className="text-xs text-slate-400 mt-1 whitespace-pre-wrap break-words">{item.desc}</div>}
                   </div>
-                  <div className="flex items-center gap-3 shrink-0">
-                    <div className="text-right"><div className="text-lg font-black text-indigo-700">{item.weight}</div><div className="text-[10px] text-slate-400">/ 30점</div></div>
-                    {canEdit&&(
-                      <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition">
-                        <button onClick={()=>startEdit(item)} className="w-7 h-7 rounded-lg border border-slate-600 bg-slate-800 flex items-center justify-center text-xs text-slate-500 hover:bg-indigo-50 hover:border-indigo-300 hover:text-indigo-600">✏</button>
-                        <button onClick={()=>removeItem(item.id)} className="w-7 h-7 rounded-lg border border-slate-600 bg-slate-800 flex items-center justify-center text-xs text-slate-500 hover:bg-red-50 hover:border-red-700/50 hover:text-red-500">✕</button>
-                      </div>
-                    )}
-                  </div>
+                  <div className="text-right shrink-0"><span className="text-lg font-black text-slate-100">{item.weight}</span><span className="text-xs text-slate-400"> 점</span></div>
                 </div>
-              )
-            )}
-            {showAddForm&&canEdit&&(
-              <div className="p-4 bg-slate-900/40 border-l-4 border-slate-300">
-                <div className="text-xs font-semibold text-slate-500 mb-3">새 항목 추가 (항목별 최대 30점)</div>
-                <div className="grid gap-3 md:grid-cols-[1fr_120px]">
-                  <input value={addForm.title} onChange={e=>setAddForm(p=>({...p,title:e.target.value}))} onKeyDown={e=>e.key==="Enter"&&addItem()}
-                    placeholder="KPI 항목명" className="h-9 rounded-xl border border-slate-600 px-3 text-sm focus:outline-none bg-slate-800"/>
-                  <div className="flex items-center gap-1">
-                    <input type="number" min={1} max={30} value={addForm.weight} onChange={e=>setAddForm(p=>({...p,weight:Math.min(30,Math.max(1,Number(e.target.value)))}))}
-                      className="h-9 w-16 rounded-xl border border-slate-600 text-center text-sm font-bold focus:outline-none bg-slate-800"/>
-                    <span className="text-xs text-slate-500">/ 30점</span>
+              ))}
+            </div>
+          </div>
+        ):activeGroups.map(g=>{
+          const st=KPI_GROUP_STYLE[g.id];
+          const its=viewItems.filter(i=>i.cat===g.id);
+          const sum=its.reduce((a,i)=>a+(Number(i.weight)||0),0);
+          const fixed=g.count===1&&its.length<=1;   // 항목이 하나면 배점 자동
+          const over=its.length>g.count;
+          const done=sum===g.points&&its.length===g.count;
+          return (
+            <div key={g.id} className={`rounded-2xl border border-slate-700/50 border-l-4 ${st.bar} bg-slate-800 shadow-sm overflow-hidden`}>
+              <div className="px-5 py-4 border-b border-slate-700/50 flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className={`text-base font-bold ${st.head}`}>{g.no} {g.name}</h3>
+                    <span className={`rounded-full border px-2.5 py-0.5 text-xs font-bold ${st.chip}`}>{g.points}점 · {g.count}개 항목</span>
                   </div>
+                  {g.guide&&<p className="text-xs text-slate-400 mt-1.5 whitespace-pre-wrap break-words">{g.guide}</p>}
+                  {canEdit&&<p className="text-[11px] text-slate-500 mt-1">{fixed?`항목이 1개라 배점 ${g.points}점이 자동으로 들어갑니다.`:`항목별 배점은 자유롭게 정하되(1점 이상), 합계가 ${g.points}점이 되어야 제출할 수 있습니다.`}</p>}
                 </div>
-                <input value={addForm.desc} onChange={e=>setAddForm(p=>({...p,desc:e.target.value}))}
-                  placeholder="설명 (선택)" className="mt-2 h-9 w-full rounded-xl border border-slate-600 px-3 text-sm focus:outline-none bg-slate-800"/>
-                <div className="mt-3 flex gap-2 justify-end"><Btn sm onClick={()=>setShowAddForm(false)}>취소</Btn><Btn sm primary onClick={addItem}>추가</Btn></div>
+                <div className={`text-right shrink-0 ${done?"text-green-400":"text-amber-400"}`}>
+                  <div className="text-xl font-black">{sum}<span className="text-xs font-semibold text-slate-400"> / {g.points}점</span></div>
+                  <div className="text-[10px] font-semibold">{done?"✓ 완료":sum<g.points?`${g.points-sum}점 남음`:sum>g.points?`${sum-g.points}점 초과`:`항목 ${g.count}개 필요`}</div>
+                </div>
               </div>
-            )}
+              <div className="divide-y divide-slate-700/40">
+                {its.length===0&&<div className="px-5 py-6 text-center text-sm text-slate-500">작성된 항목이 없습니다.</div>}
+                {its.map((item,idx)=>canEdit?(
+                  <div key={item.id} className="px-5 py-4 space-y-2">
+                    <div className="flex items-center gap-2">
+                      <span className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${st.dot}`}>{idx+1}</span>
+                      <input value={item.title} onChange={e=>upd(item.id,{title:e.target.value})} placeholder={`${g.name} ${idx+1} — 과제명`}
+                        className="flex-1 min-w-0 h-9 rounded-xl border border-slate-600 bg-slate-700 text-slate-100 px-3 text-sm focus:outline-none focus:border-indigo-500"/>
+                      {fixed?(
+                        <div className="shrink-0 w-24 text-right"><span className="text-lg font-black text-slate-100">{g.points}</span><span className="text-xs text-slate-400"> 점</span></div>
+                      ):(
+                        <div className="flex items-center gap-1 shrink-0">
+                          <input type="number" min={1} max={g.points} step={1} value={item.weight||""} placeholder="배점"
+                            onChange={e=>{const v=Math.floor(Number(e.target.value));upd(item.id,{weight:Number.isFinite(v)?Math.min(g.points,Math.max(0,v)):0});}}
+                            className="h-9 w-20 rounded-xl border border-slate-600 bg-slate-700 text-slate-100 text-center text-sm font-bold focus:outline-none focus:border-indigo-500"/>
+                          <span className="text-xs text-slate-400">점</span>
+                        </div>
+                      )}
+                      {over&&<button onClick={()=>removeItem(item.id)} title="이 항목 삭제" className="w-8 h-8 shrink-0 rounded-lg border border-red-700/50 bg-red-900/30 text-xs text-red-400 hover:bg-red-900/60">✕</button>}
+                    </div>
+                    <textarea value={item.desc||""} onChange={e=>upd(item.id,{desc:e.target.value})} rows={2} placeholder="목표·세부 내용 (선택)"
+                      className="w-full rounded-xl border border-slate-600 bg-slate-700 text-slate-100 px-3 py-2 text-sm resize-y focus:outline-none focus:border-indigo-500"/>
+                  </div>
+                ):(
+                  <div key={item.id} className="flex items-start gap-4 px-5 py-4">
+                    <span className={`w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold shrink-0 ${st.dot}`}>{idx+1}</span>
+                    <div className="flex-1 min-w-0">
+                      <div className="text-sm font-semibold text-slate-200 break-words">{item.title}</div>
+                      {item.desc&&<div className="text-xs text-slate-400 mt-1 whitespace-pre-wrap break-words">{item.desc}</div>}
+                    </div>
+                    <div className="text-right shrink-0"><span className="text-lg font-black text-slate-100">{item.weight}</span><span className="text-xs text-slate-400"> 점</span></div>
+                  </div>
+                ))}
+              </div>
+              {canEdit&&over&&<div className="px-5 py-2.5 text-xs text-red-400 bg-red-900/20 border-t border-red-700/30">이 구분은 {g.count}개 항목까지만 쓸 수 있습니다. 필요 없는 항목을 ✕로 지우세요.</div>}
+            </div>
+          );
+        })}
+        {!viewLegacy&&!canEdit&&viewItems.some(i=>!activeGroups.some(g=>g.id===i.cat))&&(
+          <div className="rounded-2xl border border-slate-700/50 bg-slate-800 px-5 py-3 text-xs text-slate-400">
+            현재 구성에 없는 구분의 항목: {viewItems.filter(i=>!activeGroups.some(g=>g.id===i.cat)).map(i=>`${i.title} (${i.weight}점)`).join(", ")}
           </div>
-          <div className="px-5 py-3 bg-slate-900/40 border-t border-slate-700/50 flex items-center justify-between">
-            <span className="text-xs text-slate-400">{draft.length}개 항목</span>
-            <span className={`text-sm font-bold ${totalW===100?"text-green-600":totalW>100?"text-red-600":"text-slate-600"}`}>{totalW}/100{totalW===100?" ✓":""}</span>
-          </div>
+        )}
+        <div className={`rounded-2xl border px-5 py-3 flex items-center justify-between gap-3 flex-wrap ${totalW===totalPoints&&!draftErrs.length?"border-green-700/50 bg-green-900/20":"border-slate-700/50 bg-slate-800"}`}>
+          <span className="text-xs text-slate-400">{activeGroups.map(g=>`${g.no} ${g.short} ${g.points}점`).join(" + ")} = {totalPoints}점</span>
+          <span className={`text-sm font-bold ${totalW===totalPoints?"text-green-400":totalW>totalPoints?"text-red-400":"text-slate-300"}`}>합계 {totalW}/{totalPoints}점{totalW===totalPoints?" ✓":""}</span>
         </div>
-        
+        {canEdit&&draftErrs.length>0&&(
+          <div className="rounded-2xl border border-slate-700/50 bg-slate-900/40 px-5 py-3 text-xs text-slate-400">
+            <div className="font-semibold text-slate-300 mb-1">제출 전에 확인하세요</div>
+            <ul className="list-disc pl-5 space-y-0.5">{draftErrs.map(e=><li key={e}>{e}</li>)}</ul>
+          </div>
+        )}
+
         {/* 성장평가 섹션 */}
         {(()=>{
           const gs=growthSelections[empNo]||{};
@@ -4539,7 +4729,7 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
                   {isGSS&&(
                     <div className="rounded-xl bg-slate-900/40 border border-slate-700/50 px-4 py-3 text-xs text-slate-400">
                       <strong className="text-slate-300">{gs.optionTitle}</strong>
-                      {gs.description&&<p className="mt-1 italic">"{gs.description}"</p>}
+                      {gs.description&&<p className="mt-1 italic whitespace-pre-wrap break-words">"{gs.description}"</p>}
                     </div>
                   )}
                 </div>
@@ -4549,7 +4739,7 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
         })()}
         {canEdit&&(
           <div className="flex justify-end gap-2">
-            <Btn onClick={()=>{setKpiItems(p=>({...p,[empNo]:draft}));showToast("임시저장되었습니다.");}}>💾 임시저장</Btn>
+            <Btn onClick={tempSave}>💾 임시저장</Btn>
             <Btn primary onClick={submit}>제출하기 →</Btn>
           </div>
         )}
@@ -4559,9 +4749,10 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
 }
 
 
-function AchSelfDiagView({currentUser,kpiItems,achScores,setAchScores,kpiSelfText,setKpiSelfText,achProgress,setAchProgress,showToast,growthOptions,growthSelections,setGrowthSelections}) {
+function AchSelfDiagView({currentUser,kpiItems,achScores,setAchScores,kpiSelfText,setKpiSelfText,achProgress,setAchProgress,showToast,growthOptions,growthSelections,setGrowthSelections,kpiStructure}) {
   const empNo=currentUser.empNo;
   const items=kpiItems[empNo]||[];
+  const kpiGroups=getKpiGroups(kpiStructure);
   const achRow=getAchRow(achProgress,empNo,"자기진단");
   const isDone=achRow?.status==="완료";
 
@@ -4628,10 +4819,10 @@ function AchSelfDiagView({currentUser,kpiItems,achScores,setAchScores,kpiSelfTex
             return (
               <div key={item.id} className="mb-3 pb-3 border-b border-slate-700/50 last:border-0">
                 <div className="flex justify-between mb-1">
-                  <span className="text-sm font-semibold text-slate-300">{item.title}</span>
+                  <span className="text-sm font-semibold text-slate-300 flex items-center gap-1.5 min-w-0"><KpiCatBadge cat={item.cat} groups={kpiGroups}/><span className="break-words">{item.title}</span></span>
                   <span className="font-bold text-indigo-700">{s!=null?s:"—"}<span className="text-slate-400 text-xs">/{item.weight}</span></span>
                 </div>
-                {txt&&<p className="text-xs text-slate-500 italic">"{txt}"</p>}
+                {txt&&<p className="text-xs text-slate-500 italic whitespace-pre-wrap break-words">"{txt}"</p>}
               </div>
             );
           })}
@@ -4661,10 +4852,11 @@ function AchSelfDiagView({currentUser,kpiItems,achScores,setAchScores,kpiSelfTex
           return (
             <div key={item.id} className="rounded-2xl border border-slate-700/50 bg-slate-800 p-5 shadow-xl">
               <div className="flex items-center gap-2 mb-1">
+                <KpiCatBadge cat={item.cat} groups={kpiGroups}/>
                 <span className="rounded-full bg-indigo-900/40 text-indigo-400 px-2.5 py-0.5 text-xs font-semibold">배점 {item.weight}점</span>
               </div>
-              <h3 className="text-base font-bold mt-2">{item.title}</h3>
-              {item.desc&&<p className="text-xs text-slate-500 mt-1">{item.desc}</p>}
+              <h3 className="text-base font-bold mt-2 break-words">{item.title}</h3>
+              {item.desc&&<p className="text-xs text-slate-500 mt-1 whitespace-pre-wrap break-words">{item.desc}</p>}
               <div className="mt-4 space-y-3">
                 <div>
                   <label className="text-xs font-semibold text-slate-400 mb-2 block">자기 점수 (0 ~ {item.weight}점){score!=null&&<span className="ml-2 text-indigo-600 font-bold">{score}점</span>}</label>
@@ -4705,7 +4897,7 @@ function AchSelfDiagView({currentUser,kpiItems,achScores,setAchScores,kpiSelfTex
               <div className="rounded-xl bg-slate-900/40 border border-slate-700/50 p-3 mb-4">
                 <div className="text-xs font-semibold text-slate-400 mb-1">KPI에서 선택한 성장 항목</div>
                 <div className="font-semibold text-slate-200">{gs.optionTitle}</div>
-                {gs.description&&<p className="text-xs text-slate-400 mt-1 italic">"{gs.description}"</p>}
+                {gs.description&&<p className="text-xs text-slate-400 mt-1 italic whitespace-pre-wrap break-words">"{gs.description}"</p>}
               </div>
               {!submitted?(
                 <div className="space-y-3">
@@ -4738,13 +4930,14 @@ function AchSelfDiagView({currentUser,kpiItems,achScores,setAchScores,kpiSelfTex
 }
 
 // ── 업적 평가자 뷰 (KPI 컨펌 + 업적 평가) ─────────────────────────────────────
-function AchPeerEvalView({currentUser,kpiItems,kpiApproval,setKpiApproval,kpiChain,achScores,setAchScores,achProgress,setAchProgress,achAssignments,showToast,kpiSelfText,growthOptions,growthSelections,setGrowthSelections}) {
+function AchPeerEvalView({currentUser,kpiItems,kpiApproval,setKpiApproval,kpiChain,achScores,setAchScores,achProgress,setAchProgress,achAssignments,showToast,kpiSelfText,growthOptions,growthSelections,setGrowthSelections,kpiStructure}) {
   const [subTab,setSubTab]=useState("kpiConfirm");
   const [selectedId,setSelectedId]=useState("");
   const [comment,setComment]=useState("");
   const [rejectComment,setRejectComment]=useState("");
   const [showRejectForm,setShowRejectForm]=useState(false);
   const [achSearch,setAchSearch]=useState("");
+  const kpiGroups=getKpiGroups(kpiStructure);
 
   // 내가 KPI 컨펌 체인에 있는 모든 피평가자 (단계 무관)
   const myKpiTargets=TARGETS.filter(t=>{
@@ -4857,7 +5050,7 @@ function AchPeerEvalView({currentUser,kpiItems,kpiApproval,setKpiApproval,kpiCha
                     {label:"반려",color:"red",items:myKpiTargets.filter(t=>kpiApproval[t.empNo]?.status==="반려")},
                     {label:"확정됨",color:"green",items:myKpiTargets.filter(t=>kpiApproval[t.empNo]?.status==="확정")},
                   ].filter(g=>g.items.length>0);
-                  const clr={amber:"border-amber-100 bg-amber-50 hover:border-amber-200",slate:"border-slate-700/50 bg-slate-800 hover:border-slate-600",blue:"border-blue-100 bg-blue-50 hover:border-blue-700/50",red:"border-red-100 bg-red-50 hover:border-red-700/50",green:"border-green-100 bg-green-50 hover:border-green-700/50"};
+                  const clr={amber:"border-amber-700/50 bg-amber-900/20 hover:border-amber-600",slate:"border-slate-700/50 bg-slate-800 hover:border-slate-600",blue:"border-blue-700/50 bg-blue-900/20 hover:border-blue-600",red:"border-red-700/50 bg-red-900/20 hover:border-red-600",green:"border-green-700/50 bg-green-900/20 hover:border-green-600"};
                   const activeBg={amber:"border-amber-700 bg-amber-700 text-white",slate:"border-slate-900 bg-slate-900 text-white",blue:"border-blue-700 bg-blue-700 text-white",red:"border-red-700 bg-red-700 text-white",green:"border-green-700 bg-green-700 text-white"};
                   const badge={amber:"bg-amber-900/40 text-amber-400",slate:"bg-slate-700/50 text-slate-400",blue:"bg-blue-900/40 text-blue-400",red:"bg-red-900/40 text-red-400",green:"bg-green-900/40 text-green-400"};
                   return groups.map(({label,color,items})=>(
@@ -4900,9 +5093,9 @@ function AchPeerEvalView({currentUser,kpiItems,kpiApproval,setKpiApproval,kpiCha
                 <div className="text-[10px] font-semibold text-green-500 px-2 py-1 mt-1">완료 ({fD.length})</div>
                 {fD.map(t=>{const p=getPerson(t.targetEmpNo);const active=sel?.id===t.id;return(
                   <button key={t.id} onClick={()=>setSelectedId(t.id)}
-                    className={`w-full rounded-2xl border p-3.5 text-left transition ${active?"border-green-700 bg-green-700 text-white":"border-green-100 bg-green-50"}`}>
+                    className={`w-full rounded-2xl border p-3.5 text-left transition ${active?"border-green-700 bg-green-700 text-white":"border-green-700/50 bg-green-900/20 hover:border-green-600"}`}>
                     <div className="text-sm font-semibold">{p.name}</div>
-                    <div className={`mt-1 text-xs ${active?"text-green-200":"text-green-700/70"}`}>{p.dept} · {t.stage} ✓</div>
+                    <div className={`mt-1 text-xs ${active?"text-green-200":"text-green-400/80"}`}>{p.dept} · {t.stage} ✓</div>
                   </button>);})}</>}
               {fL.length>0&&<>
                 <div className="text-[10px] font-semibold text-slate-400 px-2 py-1 mt-1">대기 중 ({fL.length})</div>
@@ -4988,6 +5181,24 @@ function AchPeerEvalView({currentUser,kpiItems,kpiApproval,setKpiApproval,kpiCha
                   )}
                 </>);
               })()}
+              {/* KPI 컨펌: 현재 KPI 구성 기준(① 연계과제 / ② 핵심과제)에 맞게 제출됐는지 */}
+              {isKpiTask&&items.length>0&&["제출됨","컨펌중","확정"].includes(kpiApproval[sel.targetEmpNo]?.status)&&(()=>{
+                const form=getKpiFormState(items,kpiGroups);
+                const act=kpiGroups.filter(g=>g.count>0);
+                const basis=act.map(g=>`${g.no} ${g.name} ${g.points}점(${g.count}개)`).join(" + ");
+                return form==="ok"?(
+                  <div className="rounded-2xl border border-green-700/50 bg-green-900/20 px-5 py-3 text-xs text-green-300">
+                    <span className="font-semibold">✓ KPI 구성 기준 충족</span>
+                    <span className="ml-2 text-slate-400">{act.map(g=>`${g.no} ${g.short} ${items.filter(i=>i.cat===g.id).reduce((a,i)=>a+(Number(i.weight)||0),0)}/${g.points}점`).join(" · ")}</span>
+                  </div>
+                ):(
+                  <div className="rounded-2xl border border-amber-700/50 bg-amber-900/20 px-5 py-3 text-xs text-amber-300 leading-relaxed">
+                    <div className="font-semibold">⚠ 현재 KPI 구성 기준과 다릅니다 <span className="font-normal text-slate-400">(기준: {basis})</span></div>
+                    <p className="mt-1">{form==="legacy"?"구분(연계/핵심) 없이 예전 방식으로 작성된 KPI입니다.":checkKpiItems(items,kpiGroups).join(" / ")}</p>
+                    <p className="mt-1 text-slate-400">새 기준으로 다시 작성하게 하려면 반려하세요.</p>
+                  </div>
+                );
+              })()}
               {items.map(item=>{
                 const selfScore=achScores[SKA(sel.targetEmpNo,"자기진단",sel.targetEmpNo,item.id)];
                 const selfTxt=kpiSelfText?.[`${sel.targetEmpNo}|${item.id}`]||"";
@@ -4995,18 +5206,19 @@ function AchPeerEvalView({currentUser,kpiItems,kpiApproval,setKpiApproval,kpiCha
                 const evScore=evSk?achScores[evSk]:null;
                 return (
                   <div key={item.id} className="rounded-2xl border border-slate-700/50 bg-slate-800 p-5 shadow-xl">
-                    <div className="flex items-center gap-2 mb-2">
-                      <span className="rounded-full bg-indigo-900/40 text-indigo-400 px-2.5 py-0.5 text-xs font-semibold">배점 {item.weight}점 (최대 30점)</span>
-                      <h3 className="text-sm font-bold">{item.title}</h3>
+                    <div className="flex items-center gap-2 mb-2 flex-wrap">
+                      <KpiCatBadge cat={item.cat} groups={kpiGroups}/>
+                      <span className="rounded-full bg-indigo-900/40 text-indigo-400 px-2.5 py-0.5 text-xs font-semibold">배점 {item.weight}점</span>
+                      <h3 className="text-sm font-bold break-words">{item.title}</h3>
                     </div>
-                    {item.desc&&<p className="text-xs text-slate-500 mb-3">{item.desc}</p>}
+                    {item.desc&&<p className="text-xs text-slate-500 mb-3 whitespace-pre-wrap break-words">{item.desc}</p>}
                     {!isKpiTask&&(
                       <div className="rounded-xl bg-slate-900/40 border border-slate-700/50 p-3 mb-3">
                         <div className="flex items-center gap-2 mb-1.5">
                           <span className="text-[10px] font-semibold text-slate-500">피평가자 자기진단</span>
                           {selfScore!=null&&<span className="ml-auto text-xs font-bold text-violet-700">{selfScore}/{item.weight}점</span>}
                         </div>
-                        <p className="text-xs text-slate-400 leading-relaxed">{selfTxt||<span className="text-slate-400 italic">서술 없음</span>}</p>
+                        <p className="text-xs text-slate-400 leading-relaxed whitespace-pre-wrap break-words">{selfTxt||<span className="text-slate-400 italic">서술 없음</span>}</p>
                       </div>
                     )}
                     {!isKpiTask&&!isReadOnly&&(
@@ -5038,7 +5250,7 @@ function AchPeerEvalView({currentUser,kpiItems,kpiApproval,setKpiApproval,kpiCha
                         <div className="rounded-xl bg-slate-700/50 border border-slate-600/70 p-4">
                           <div className="text-xs font-semibold text-slate-400 mb-1">선택 항목</div>
                           <div className="font-semibold text-slate-200 mb-2">{gs.optionTitle}</div>
-                          {gs.description&&<><div className="text-xs font-semibold text-slate-400 mb-1">성장 계획</div><p className="text-sm text-slate-300">{gs.description}</p></>}
+                          {gs.description&&<><div className="text-xs font-semibold text-slate-400 mb-1">성장 계획</div><p className="text-sm text-slate-300 whitespace-pre-wrap break-words">{gs.description}</p></>}
                         </div>
                         <p className="mt-2 text-[10px] text-slate-400">※ KPI 최종 확정 시 성장평가 계획도 함께 확정됩니다.</p>
                       </div>
@@ -5093,7 +5305,7 @@ function AchPeerEvalView({currentUser,kpiItems,kpiApproval,setKpiApproval,kpiCha
                     <div className="rounded-xl bg-slate-900/40 border border-slate-700/50 p-4 mb-4">
                       <div className="text-xs font-semibold text-slate-400 mb-1">선택 항목</div>
                       <div className="font-semibold text-slate-200 mb-2">{gs.optionTitle}</div>
-                      {gs.description&&<><div className="text-xs font-semibold text-slate-400 mb-1">성장 계획</div><p className="text-sm text-slate-300">{gs.description}</p></>}
+                      {gs.description&&<><div className="text-xs font-semibold text-slate-400 mb-1">성장 계획</div><p className="text-sm text-slate-300 whitespace-pre-wrap break-words">{gs.description}</p></>}
                       <div className="mt-3 pt-3 border-t border-slate-700/50">
                         <div className="text-xs font-semibold text-slate-400 mb-1">피평가자 본인진단 결과</div>
                         <span className={`inline-flex items-center rounded-full px-3 py-1 text-sm font-bold ${gs.selfDiagStatus==="완료"?"bg-green-900/40 text-green-400":"bg-red-900/40 text-red-400"}`}>
@@ -5173,7 +5385,7 @@ function App() {
   const [evalType,setEvalType] = useState("역량"); // "역량"|"업적"
   const [achAssignments,setAchAssignments] = useState(()=>initAchAssignments());
   const [kpiItems,setKpiItems] = useState({});
-  const [kpiTemplate,setKpiTemplate] = useState({items:[]});
+  const [kpiStructure,setKpiStructure] = useState(null); // 관리자 'KPI 구성 설정' (settings.hr_kpi_structure). null = 기본값(연계 70점·3개 + 핵심 30점·1개)
   const [contributions,setContributions] = useState({});
   const [kpiApproval,setKpiApproval] = useState(()=>initKpiApproval());
   const [kpiChain,setKpiChain] = useState(()=>initKpiChain());
@@ -5205,6 +5417,8 @@ function App() {
           const raw=p("hr_ach_weights"), rs=p("hr_seasons"), rc=fsSettings["hr_current_season_id"];
           const rx=p("hr_season_archive");
           const rfw=p("hr_final_weights"), rgo=p("hr_growth_options");
+          const rks=p("hr_kpi_structure");
+          if(rks){setKpiStructure(rks);}
           if(ra){setAssignments(ra);} if(rl){setLeaderCompetencies(rl);} if(rm){setMemberCompetencies(rm);}
           if(rw){setWeights(rw);} if(rkc){setKpiChain(rkc);} if(raa){setAchAssignments(raa);}
           if(raw){setAchWeights(raw);} if(rs){setSeasons(rs);}
@@ -5220,6 +5434,8 @@ function App() {
           const rs=localStorage.getItem("hr_seasons"); const rc=localStorage.getItem("hr_current_season_id");
           const rx=localStorage.getItem("hr_season_archive");
           const rfw=localStorage.getItem("hr_final_weights"); const rgo=localStorage.getItem("hr_growth_options");
+          const rks=localStorage.getItem("hr_kpi_structure");
+          if(rks&&rks!=="null"){try{setKpiStructure(JSON.parse(rks));}catch(e){}}
           if(ra){setAssignments(JSON.parse(ra));} if(rl){setLeaderCompetencies(JSON.parse(rl));}
           if(rm){setMemberCompetencies(JSON.parse(rm));} if(rw){setWeights(JSON.parse(rw));}
           if(rkc){setKpiChain(JSON.parse(rkc));} if(raa){setAchAssignments(JSON.parse(raa));}
@@ -5251,9 +5467,8 @@ function App() {
           if(fsGrowth.growthSelections) setGrowthSelections(fsGrowth.growthSelections);
           if(fsGrowth.growthOptions)    setGrowthOptions(fsGrowth.growthOptions);
         }
-        const fsKpiTpl   = await window.FS.get("kpiTemplate");
+        // (예전 'KPI 항목 설정'의 kpiTemplate 문서는 'KPI 구성 설정'으로 대체되어 더 이상 읽거나 쓰지 않는다)
         const fsContrib  = await window.FS.get("contributions");
-        if(fsKpiTpl?.items) setKpiTemplate({items:fsKpiTpl.items});
         if(fsContrib?.contributions) setContributions(fsContrib.contributions);
         if(fsSettings||fsScores) {
           setToast("☁️ 클라우드에서 데이터를 불러왔습니다.");
@@ -5282,7 +5497,6 @@ function App() {
   useEffect(()=>{ if(storageLoaded) window.FS.save("people",{data:allPeople}); },[allPeople,storageLoaded]);
   useEffect(()=>{ if(storageLoaded) window.FS.save("kpi",{kpiItems,kpiApproval,kpiSelfText,achScores,achProgress}); },[kpiItems,kpiApproval,kpiSelfText,achScores,achProgress,storageLoaded]);
   useEffect(()=>{ if(storageLoaded) window.FS.save("growth",{growthSelections,growthOptions}); },[growthSelections,growthOptions,storageLoaded]);
-  useEffect(()=>{ if(storageLoaded) window.FS.save("kpiTemplate",kpiTemplate); },[kpiTemplate,storageLoaded]);
   useEffect(()=>{ if(storageLoaded) window.FS.save("contributions",{contributions}); },[contributions,storageLoaded]);
 
   // 같은 진행 행을 여러 평가자가 동시에 제출해 병합될 때, 현재 평가자 배정 기준으로 상태·진행률 재계산
@@ -5359,6 +5573,7 @@ function App() {
       hr_kpi_chain: JSON.stringify(kpiChain),
       hr_ach_assignments: JSON.stringify(achAssignments),
       hr_ach_weights: JSON.stringify(achWeights),
+      ...(kpiStructure?{hr_kpi_structure:JSON.stringify(kpiStructure)}:{}),
     };
     const blob = new Blob([JSON.stringify(data,null,2)],{type:"application/json"});
     const url = URL.createObjectURL(blob);
@@ -5382,6 +5597,7 @@ function App() {
         if(data.hr_kpi_chain){const v=JSON.parse(data.hr_kpi_chain);localStorage.setItem("hr_kpi_chain",data.hr_kpi_chain);setKpiChain(v);}
         if(data.hr_ach_assignments){const v=JSON.parse(data.hr_ach_assignments);localStorage.setItem("hr_ach_assignments",data.hr_ach_assignments);setAchAssignments(v);}
         if(data.hr_ach_weights){const v=JSON.parse(data.hr_ach_weights);localStorage.setItem("hr_ach_weights",data.hr_ach_weights);setAchWeights(v);}
+        if(data.hr_kpi_structure){const v=JSON.parse(data.hr_kpi_structure);if(v){localStorage.setItem("hr_kpi_structure",data.hr_kpi_structure);setKpiStructure(v);}}
         showToast("설정을 성공적으로 가져왔습니다.");
       } catch(err) {
         showToast("파일 형식이 올바르지 않습니다.");
@@ -5513,7 +5729,7 @@ function App() {
     if(src){
       const carriedKpiItems={};
       Object.keys(src.kpiItems||{}).forEach(empNo=>{
-        carriedKpiItems[empNo]=(src.kpiItems[empNo]||[]).map(it=>({id:it.id,title:it.title,desc:it.desc,weight:it.weight}));
+        carriedKpiItems[empNo]=(src.kpiItems[empNo]||[]).map(it=>{const o={id:it.id,title:it.title,desc:it.desc,weight:it.weight};if(it.cat)o.cat=it.cat;return o;});   // cat: 연계/핵심 구분 유지
       });
       setKpiItems(carriedKpiItems);
       const carriedGrowth={};
@@ -5629,7 +5845,7 @@ function App() {
             essayAnswers={essayAnswers}
             growthOptions={growthOptions} setGrowthOptions={setGrowthOptions}
             growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
-            kpiTemplate={kpiTemplate} setKpiTemplate={setKpiTemplate}
+            kpiStructure={kpiStructure} setKpiStructure={setKpiStructure} setKpiApproval={setKpiApproval}
             contributions={contributions} setContributions={setContributions}/>
         : evalType==="업적"
           ? (() => {
@@ -5642,13 +5858,13 @@ function App() {
                   return <KpiSetupView currentUser={currentUser} kpiItems={kpiItems} setKpiItems={setKpiItems}
                     kpiApproval={kpiApproval} setKpiApproval={setKpiApproval} kpiChain={kpiChain} showToast={showToast}
                     growthOptions={growthOptions} growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
-                    kpiTemplate={kpiTemplate}/>;
+                    kpiStructure={kpiStructure}/>;
                 }
                 return <AchSelfDiagView currentUser={currentUser} kpiItems={kpiItems}
                   achScores={achScores} setAchScores={setAchScores} kpiSelfText={kpiSelfText} setKpiSelfText={setKpiSelfText}
                   achProgress={achProgress} setAchProgress={setAchProgress} showToast={showToast}
                   growthOptions={growthOptions} growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
-            kpiTemplate={kpiTemplate} setKpiTemplate={setKpiTemplate}
+            kpiStructure={kpiStructure}
             contributions={contributions} setContributions={setContributions}/>;
               }
               // 타인평가 탭
@@ -5657,7 +5873,7 @@ function App() {
                 achScores={achScores} setAchScores={setAchScores} achProgress={achProgress} setAchProgress={setAchProgress}
                 achAssignments={achAssignments} showToast={showToast} kpiSelfText={kpiSelfText}
                 growthOptions={growthOptions} growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
-            kpiTemplate={kpiTemplate} setKpiTemplate={setKpiTemplate}
+            kpiStructure={kpiStructure}
             contributions={contributions} setContributions={setContributions}/>;
             })()
           : evalTab==="selfDiag"&&showSelfDiagTab
