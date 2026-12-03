@@ -39,15 +39,38 @@
     console.warn("⚠️ Firebase 초기화 실패:", e.message);
   }
 
+  // ==FS-BEGIN== (테스트 도구 .claude/hr-test/build.py 가 이 구간을 잘라 단위 테스트한다 — 표식 유지)
   // Firestore REST API 직접 통신 (SDK WebSocket 우회)
+  //
+  // [여러 사람이 동시에 써도 서로 덮어쓰지 않는 저장 방식]
+  //  1. 처음 읽은 서버 값을 문서별 "기준(_base)"으로 기억한다.
+  //  2. 자동저장은 기준과 비교해 "내가 바꾼 항목"만 필드 경로 단위로 저장한다(서버 읽기 불필요).
+  //     → 그 사이 다른 사람이 저장한 항목은 건드리지 않는다. 페이지를 열기만 해서는 아무것도 쓰지 않는다.
+  //  3. 여러 사람이 함께 고치는 배열(진행상태·업적진행·사용자·직원)은 저장 직전에 서버 최신본을 읽어
+  //     행(id/사번) 단위로 3-way 병합하고, 그 사이 아무도 저장하지 않았을 때만 쓴다(updateTime 사전조건, 충돌 시 재시도).
+  //     같은 행을 동시에 고친 경우 필드별로 합치고, 완료자(completedBy)는 합집합 → 상태·진행률은 resolvers 로 재계산.
+  //  4. 저장 실패는 fs-save 이벤트로 화면에 알리고 자동 재시도한다.
   window.FS = {
     COL: "hr_megaline",
     BASE: "https://firestore.googleapis.com/v1/projects/" + FIREBASE_CONFIG.projectId + "/databases/(default)/documents",
     KEY: FIREBASE_CONFIG.apiKey,
+    DEBOUNCE: 1500,     // 마지막 변경 후 저장까지 기다리는 시간(ms)
+    RETRY_BASE: 2000,   // 저장 실패 시 재시도 간격 시작값(ms) — 실패할수록 2배, 최대 30초
+    MAX_PATHS: 300,     // 한 필드에서 바뀐 항목이 이보다 많으면(시즌 초기화 등) 병합 저장으로 처리
+    MAX_QS: 6000,       // PATCH 한 번에 싣는 필드 경로 쿼리 길이 상한 — 넘으면 나눠서 저장
+    // 여러 사람이 함께 고치는 배열: "문서:필드" → 행 식별키
+    KEYED: {
+      "progress:data":   function (r) { return r ? (r.id || (r.targetEmpNo + "-" + r.stage)) : null; },
+      "kpi:achProgress": function (r) { return r ? (r.id || (r.targetEmpNo + "-업적-" + r.stage)) : null; },
+      "users:data":      function (u) { return u ? u.empNo : null; },
+      "people:data":     function (p) { return p ? p.empNo : null; }
+    },
+    resolvers: {},      // 앱이 등록: 동시 제출로 합쳐진 행의 상태·진행률 재계산 함수
+    _base: {}, _pending: {}, _timers: {}, _running: {}, _failed: {},
     _toFS(v) {
       if (v === null || v === undefined) return {nullValue: null};
       if (typeof v === "string") return {stringValue: v};
-      if (typeof v === "number") return Number.isInteger(v) ? {integerValue: String(v)} : {doubleValue: v};
+      if (typeof v === "number") return !isFinite(v) ? {nullValue: null} : Number.isInteger(v) ? {integerValue: String(v)} : {doubleValue: v};   // NaN·Infinity 는 저장할 수 없어 null 로
       if (typeof v === "boolean") return {booleanValue: v};
       if (Array.isArray(v)) return {arrayValue: {values: v.map(x => this._toFS(x))}};
       if (typeof v === "object") { const f = {}; for (const k in v) f[k] = this._toFS(v[k]); return {mapValue: {fields: f}}; }
@@ -63,33 +86,310 @@
       if ("mapValue" in v) { const o = {}; const f = v.mapValue.fields || {}; for (const k in f) o[k] = this._fromFS(f[k]); return o; }
       return null;
     },
-    async set(docName, data) {
-      try {
-        const fields = {}; for (const k in data) fields[k] = this._toFS(data[k]);
-        const masks = Object.keys(data).map(k => "updateMask.fieldPaths=" + encodeURIComponent(k)).join("&");
-        await fetch(this.BASE + "/" + this.COL + "/" + docName + "?key=" + this.KEY + "&" + masks, {
-          method: "PATCH", headers: {"Content-Type": "application/json"}, body: JSON.stringify({fields})
-        });
-      } catch(e) { console.warn("Firestore 저장 오류:", e); }
+    _clone(v) { return v === undefined ? undefined : JSON.parse(JSON.stringify(v)); },
+    _isMap(v) { return v !== null && typeof v === "object" && !Array.isArray(v); },
+    _eq(a, b) {
+      if (a === b) return true;
+      if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
+      const aa = Array.isArray(a);
+      if (aa !== Array.isArray(b)) return false;
+      if (aa) {
+        if (a.length !== b.length) return false;
+        for (let i = 0; i < a.length; i++) if (!this._eq(a[i], b[i])) return false;
+        return true;
+      }
+      const ka = Object.keys(a);
+      if (ka.length !== Object.keys(b).length) return false;
+      for (const k of ka) if (!Object.prototype.hasOwnProperty.call(b, k) || !this._eq(a[k], b[k])) return false;
+      return true;
     },
-    // 404(문서 없음)와 네트워크/서버 오류를 구분한다. 오류 시에는 null이 아니라 throw 하여
-    // 호출 측이 "데이터 없음"으로 착각해 빈 상태를 덮어쓰는(자동저장) 사고를 막는다.
-    async get(docName, retries) {
+    // 필드 경로: 식별자 모양이 아니면 백틱으로 감싼다. 예) data.`a015|1차평가|a078|리더십|0`
+    _fp(path) {
+      return path.map(function (s) {
+        s = String(s);
+        return /^[A-Za-z_][A-Za-z_0-9]*$/.test(s) ? s : "`" + s.replace(/\\/g, "\\\\").replace(/`/g, "\\`") + "`";
+      }).join(".");
+    },
+    _docUrl(docName) { return this.BASE + "/" + this.COL + "/" + docName + "?key=" + this.KEY; },
+    _sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); },
+    _emit(type, docName, msg) {
+      try { window.dispatchEvent(new CustomEvent("fs-save", {detail: {type: type, doc: docName, msg: msg || ""}})); } catch(e) {}
+    },
+    async _fetch(url, opts) {
+      const ctl = typeof AbortController === "function" ? new AbortController() : null;
+      const t = ctl ? setTimeout(function () { ctl.abort(); }, 60000) : null;   // 응답 없는 요청이 저장 줄을 막지 않도록 60초 제한
+      try { return await fetch(url, ctl ? Object.assign({}, opts, {signal: ctl.signal}) : opts); }
+      finally { if (t) clearTimeout(t); }
+    },
+    async _err(res) {
+      let txt = "";
+      try { txt = await res.text(); const j = JSON.parse(txt); if (j && j.error) return (j.error.status || "") + " " + (j.error.message || ""); } catch(e) {}
+      return "HTTP " + res.status + (txt ? " " + txt.slice(0, 200) : "");
+    },
+
+    // ── 설정(settings) 저장: hr_* 키 하나 = 필드 하나를 그대로 저장한다. 실패하면 화면에 알린다. ──
+    async set(docName, data) {
+      const fields = {}; for (const k in data) fields[k] = this._toFS(data[k]);
+      const qs = Object.keys(data).map(k => "updateMask.fieldPaths=" + encodeURIComponent(this._fp([k]))).join("&");
+      let last = "";
+      for (let i = 0; i < 3; i++) {
+        try {
+          const res = await this._fetch(this._docUrl(docName) + "&" + qs, {
+            method: "PATCH", headers: {"Content-Type": "application/json"}, body: JSON.stringify({fields: fields})
+          });
+          if (res.ok) return true;
+          last = await this._err(res);
+          if (res.status < 500 && res.status !== 429) break;   // 4xx 는 다시 보내도 결과가 같다
+        } catch(e) { last = String((e && e.message) || e); }
+        await this._sleep(700 * (i + 1));
+      }
+      console.warn("Firestore 저장 오류:", docName, last);
+      this._emit("set-error", docName, last);
+      return false;
+    },
+
+    // ── 읽기 ── {exists, data, updateTime}. fields 를 주면 그 필드만 받는다.
+    async _getRaw(docName, retries, fields) {
       retries = retries == null ? 2 : retries;
       try {
-        const res = await fetch(this.BASE + "/" + this.COL + "/" + docName + "?key=" + this.KEY);
-        if (res.status === 404) return null;
+        let url = this._docUrl(docName);
+        if (fields && fields.length) url += "&" + fields.map(f => "mask.fieldPaths=" + encodeURIComponent(this._fp([f]))).join("&");
+        const res = await this._fetch(url, {});
+        if (res.status === 404) return {exists: false, data: {}, updateTime: null};
         if (!res.ok) throw new Error("Firestore HTTP " + res.status);
         const doc = await res.json();
-        if (!doc.fields) return null;
-        const o = {}; for (const k in doc.fields) o[k] = this._fromFS(doc.fields[k]); return o;
+        const o = {}, f = doc.fields || {};
+        for (const k in f) o[k] = this._fromFS(f[k]);
+        return {exists: true, data: o, updateTime: doc.updateTime || null};
       } catch(e) {
-        if (retries > 0) { await new Promise(r => setTimeout(r, 500)); return this.get(docName, retries - 1); }
+        if (retries > 0) { await this._sleep(500); return this._getRaw(docName, retries - 1, fields); }
         console.warn("Firestore 읽기 오류:", e);
         throw e;
       }
+    },
+    // 404(문서 없음)와 네트워크/서버 오류를 구분한다. 오류 시에는 null이 아니라 throw 하여
+    // 호출 측이 "데이터 없음"으로 착각해 빈 상태를 덮어쓰는(자동저장) 사고를 막는다.
+    // 처음 읽은 값이 그 문서의 저장 기준(_base)이 된다.
+    async get(docName, retries) {
+      const r = await this._getRaw(docName, retries);
+      if (!(docName in this._base)) this._base[docName] = this._clone(r.data);
+      return Object.keys(r.data).length ? r.data : null;
+    },
+
+    // ── 자동저장 ── 앱 상태가 바뀔 때마다 호출된다. 마지막 변경 후 DEBOUNCE 뒤에 "바뀐 부분만" 저장.
+    save(docName, next) {
+      this._pending[docName] = next;
+      clearTimeout(this._timers[docName]);
+      this._timers[docName] = setTimeout(() => { delete this._timers[docName]; this._kick(docName); }, this.DEBOUNCE);
+    },
+    // 기다리는 저장을 바로 실행하고 끝날 때까지 기다린다.
+    async flush() {
+      Object.keys(this._timers).forEach(d => { clearTimeout(this._timers[d]); delete this._timers[d]; this._kick(d); });
+      await Promise.all(Object.keys(this._running).map(d => this._running[d]));
+    },
+    // 아직 서버에 반영되지 않은 "실제 변경"이 있는지 (저장 중·재시도 대기 포함)
+    hasUnsaved() {
+      if (Object.keys(this._running).length || Object.keys(this._failed).length) return true;
+      for (const d of Object.keys(this._pending)) {
+        if (!(d in this._base)) return true;
+        const local = this._fromFS(this._toFS(this._pending[d])), base = this._base[d];
+        for (const f of Object.keys(local)) if (!this._eq(base[f], local[f])) return true;
+      }
+      return false;
+    },
+    // 문서별로 저장을 한 줄로 세운다(앞 저장이 끝나야 다음 저장) → 늦게 도착한 옛 값이 새 값을 덮는 일이 없다.
+    _kick(docName) {
+      if (this._running[docName]) return this._running[docName];
+      if (!(docName in this._pending)) return Promise.resolve();
+      const self = this;
+      const p = (async function () {
+        await null;   // _running 등록이 먼저 끝나도록 한 박자 양보
+        try {
+          while (docName in self._pending) {
+            const next = self._pending[docName];
+            delete self._pending[docName];
+            try {
+              await self._saveOnce(docName, next);
+              if (self._failed[docName]) { delete self._failed[docName]; self._emit("recovered", docName); }
+            } catch(e) {
+              if (!(docName in self._pending)) self._pending[docName] = next;   // 새 변경이 없으면 이번 것을 다시 대기
+              const n = (self._failed[docName] || 0) + 1;
+              self._failed[docName] = n;
+              const msg = e && e.message ? e.message : String(e);
+              console.warn("Firestore 저장 실패 " + n + "회 — 자동 재시도:", docName, msg);
+              if (n === 2 || n % 10 === 0) self._emit("error", docName, msg);
+              clearTimeout(self._timers[docName]);
+              self._timers[docName] = setTimeout(function () { delete self._timers[docName]; self._kick(docName); },
+                Math.min(30000, self.RETRY_BASE * Math.pow(2, n - 1)));
+              return;
+            }
+          }
+        } finally { delete self._running[docName]; }
+      })();
+      this._running[docName] = p;
+      return p;
+    },
+    async _saveOnce(docName, next) {
+      if (!(docName in this._base)) throw new Error("기준 데이터가 없어 저장하지 않음: " + docName);
+      const base = this._base[docName];
+      const local = this._fromFS(this._toFS(next));   // 실제 저장될 모양으로 정규화
+      const fast = [], merge = [];
+      for (const f of Object.keys(local)) {
+        if (this._eq(base[f], local[f])) continue;
+        if (this.KEYED[docName + ":" + f]) { merge.push(f); continue; }
+        const ops = [];
+        this._diff(base[f], local[f], [f], ops);
+        if (ops.length > this.MAX_PATHS) merge.push(f); else Array.prototype.push.apply(fast, ops);
+      }
+      if (fast.length && !(await this._patchPaths(docName, fast))) {
+        fast.forEach(op => { if (merge.indexOf(op.path[0]) < 0) merge.push(op.path[0]); });
+      }
+      if (merge.length) await this._mergeWrite(docName, merge, local);
+    },
+    // 기준(b)과 내 값(l)을 비교해 바뀐 경로(ops)를 만든다. 맵은 키 단위로 내려가고, 배열·값은 통째로.
+    _diff(b, l, path, ops) {
+      if (this._eq(b, l)) return;
+      if (this._isMap(b) && this._isMap(l) && path.length < 16) {
+        for (const k of Object.keys(b)) {
+          if (!Object.prototype.hasOwnProperty.call(l, k)) ops.push({path: path.concat(k), del: true});
+          else this._diff(b[k], l[k], path.concat(k), ops);
+        }
+        for (const k of Object.keys(l)) if (!Object.prototype.hasOwnProperty.call(b, k)) ops.push({path: path.concat(k), value: l[k]});
+        return;
+      }
+      ops.push({path: path, value: l});
+    },
+    // 바뀐 경로만 PATCH (서버 읽기 없음). 경로가 거부되면 false → 병합 저장으로 대신한다.
+    async _patchPaths(docName, ops) {
+      const base = this._base[docName];
+      const chunks = [];
+      let cur = [], len = 0;
+      for (const op of ops) {
+        op.q = "updateMask.fieldPaths=" + encodeURIComponent(this._fp(op.path));
+        if (cur.length && len + op.q.length > this.MAX_QS) { chunks.push(cur); cur = []; len = 0; }
+        cur.push(op); len += op.q.length + 1;
+      }
+      if (cur.length) chunks.push(cur);
+      for (const ch of chunks) {
+        const fields = {};
+        for (const op of ch) if (!op.del) this._setFS(fields, op.path, this._toFS(op.value));
+        const res = await this._fetch(this._docUrl(docName) + "&" + ch.map(op => op.q).join("&"), {
+          method: "PATCH", headers: {"Content-Type": "application/json"}, body: JSON.stringify({fields: fields})
+        });
+        if (!res.ok) {
+          const err = await this._err(res);
+          if (res.status === 400 && /INVALID_ARGUMENT/.test(err)) { console.warn("필드 경로 저장 거부 → 병합 저장으로 대신:", err); return false; }
+          throw new Error("HTTP " + res.status + " " + err);
+        }
+        for (const op of ch) this._applyOp(base, op);
+      }
+      return true;
+    },
+    _setFS(fields, path, val) {
+      let f = fields;
+      for (let i = 0; i < path.length - 1; i++) {
+        if (!f[path[i]] || !f[path[i]].mapValue) f[path[i]] = {mapValue: {fields: {}}};
+        f = f[path[i]].mapValue.fields;
+      }
+      f[path[path.length - 1]] = val;
+    },
+    _applyOp(obj, op) {
+      let o = obj;
+      for (let i = 0; i < op.path.length - 1; i++) {
+        if (!this._isMap(o[op.path[i]])) o[op.path[i]] = {};
+        o = o[op.path[i]];
+      }
+      const last = op.path[op.path.length - 1];
+      if (op.del) delete o[last]; else o[last] = this._clone(op.value);
+    },
+    // 서버 최신본을 읽어 3-way 병합 → 그 사이 아무도 안 썼을 때만 저장. 겹치면 다시 읽어서 재시도.
+    async _mergeWrite(docName, fieldNames, local) {
+      let precondition = true;
+      for (let attempt = 0; attempt < 8; attempt++) {
+        if (attempt) await this._sleep(100 + Math.random() * 300 * attempt);
+        const srv = await this._getRaw(docName, 2, fieldNames);
+        const base = this._base[docName];
+        const body = {};
+        for (const f of fieldNames) {
+          const m = this._merge3(base[f], local[f], srv.data[f], docName, [f]);
+          if (m !== undefined) body[f] = this._toFS(m);
+        }
+        let url = this._docUrl(docName) + "&" + fieldNames.map(f => "updateMask.fieldPaths=" + encodeURIComponent(this._fp([f]))).join("&");
+        if (precondition && srv.exists && srv.updateTime) url += "&currentDocument.updateTime=" + encodeURIComponent(srv.updateTime);
+        else if (precondition && !srv.exists) url += "&currentDocument.exists=false";
+        const res = await this._fetch(url, {method: "PATCH", headers: {"Content-Type": "application/json"}, body: JSON.stringify({fields: body})});
+        if (res.ok) { for (const f of fieldNames) base[f] = this._clone(local[f]); return; }
+        const err = await this._err(res);
+        if (res.status === 409 || /FAILED_PRECONDITION|ABORTED|ALREADY_EXISTS/.test(err)) continue;   // 그 사이 누가 저장함 → 다시
+        if (precondition && res.status === 400 && /INVALID_ARGUMENT/.test(err)) { console.warn("사전조건 거부 → 사전조건 없이 병합 저장:", err); precondition = false; continue; }
+        throw new Error("HTTP " + res.status + " " + err);
+      }
+      throw new Error("다른 사용자와 저장이 계속 겹칩니다");
+    },
+    // 3-way 병합: b=내 기준, l=내 값, s=서버 최신. 내가 안 바꾼 건 서버 값, 서버가 안 바꾼 건 내 값.
+    _merge3(b, l, s, docName, path) {
+      if (this._eq(l, b)) return s;
+      if (this._eq(s, b) || this._eq(s, l)) return l;
+      const keyFn = path.length === 1 ? this.KEYED[docName + ":" + path[0]] : null;
+      if (keyFn && Array.isArray(l) && Array.isArray(s)) return this._mergeKeyed(Array.isArray(b) ? b : [], l, s, keyFn, docName, path);
+      if (this._isMap(l) && this._isMap(s)) {
+        const bb = this._isMap(b) ? b : {}, out = {}, keys = new Set();
+        [s, l, bb].forEach(o => { for (const k of Object.keys(o)) keys.add(k); });
+        keys.forEach(k => {
+          const v = this._merge3(bb[k], l[k], s[k], docName, path.concat(k));
+          if (v !== undefined) out[k] = v;
+        });
+        return out;
+      }
+      if (path[path.length - 1] === "completedBy" && Array.isArray(l) && Array.isArray(s)) {
+        const bb = Array.isArray(b) ? b : [];
+        const removed = bb.filter(x => l.indexOf(x) < 0);
+        const out = s.filter(x => removed.indexOf(x) < 0);
+        l.forEach(x => { if (bb.indexOf(x) < 0 && out.indexOf(x) < 0) out.push(x); });
+        return out;
+      }
+      return l;   // 같은 값을 둘 다 바꿈 → 나중 저장 우선
+    },
+    // 행 배열 병합: 서버 순서 유지, 같은 식별키 행끼리 3-way 병합, 내가 새로 추가한 행은 뒤에 붙인다.
+    _mergeKeyed(b, l, s, keyFn, docName, path) {
+      const index = arr => { const m = new Map(); arr.forEach(e => { const k = keyFn(e); if (k != null && !m.has(k)) m.set(k, e); }); return m; };
+      const bm = index(b), lm = index(l), seen = new Set(), out = [];
+      const fix = this.resolvers && this.resolvers[docName + ":" + path[0]];
+      const put = (k, se) => {
+        const be = bm.get(k), le = lm.get(k);
+        let v = this._merge3(be, le, se, docName, path.concat(String(k)));
+        if (v !== undefined && fix && se !== undefined && !this._eq(le, be) && !this._eq(se, be) && !this._eq(se, le)) {
+          try { v = fix(v) || v; } catch(e) { console.warn("병합 행 재계산 오류:", e); }
+        }
+        if (v !== undefined) out.push(v);
+      };
+      s.forEach(se => {
+        const k = keyFn(se);
+        if (k == null || seen.has(k)) { out.push(se); return; }   // 식별키 없는 행·중복 행은 서버 그대로
+        seen.add(k); put(k, se);
+      });
+      l.forEach(le => {
+        const k = keyFn(le);
+        if (k == null) { if (!s.some(se => this._eq(se, le))) out.push(le); return; }
+        if (seen.has(k)) return;
+        seen.add(k); put(k, undefined);
+      });
+      return out;
+    },
+    // 시즌 작업 전 점검: 내 저장을 모두 끝낸 뒤, 그 사이 다른 사람이 저장했는지(서버 ≠ 기준) 확인한다.
+    async isStale(docNames) {
+      await this.flush();
+      if (this.hasUnsaved()) throw new Error("아직 저장되지 않은 변경이 있습니다");
+      for (const d of docNames) {
+        if (!(d in this._base)) continue;
+        const r = await this._getRaw(d);
+        const b = this._base[d], keys = new Set(Object.keys(b).concat(Object.keys(r.data)));
+        for (const k of keys) if (!this._eq(b[k], r.data[k])) return true;
+      }
+      return false;
     }
   };
+  // ==FS-END==
   console.log("✅ Firestore REST API 모드 활성화");
 
   // localStorage.setItem 인터셉터: hr_ 키는 Firestore에도 자동 동기화
@@ -242,6 +542,14 @@ function getEvaluators(assignments,t,s) {
   return Array.isArray(v)?v.filter(x=>x&&x!==NONE):(v&&v!==NONE?[v]:[]);
 }
 function hasEvaluator(assignments,t,s) { return getEvaluators(assignments,t,s).length>0; }
+// 동시 제출로 완료자(completedBy)가 합쳐진 행의 상태·진행률을 제출 로직과 같은 규칙으로 다시 계산 (FS 병합 저장에서 사용)
+function fixMergedProgressRow(row,req,selfStage) {
+  if (!row||row.stage===selfStage||!req.length) return row;
+  const cb = row.completedBy||[];
+  if (req.every(e=>cb.includes(e))) return {...row,status:"완료",progress:100};
+  if (cb.length) return {...row,status:"작성중",progress:Math.round(cb.length/req.length*100)};
+  return row;
+}
 function isStageCompleteOrSkipped(assignments,progressRows,t,s) {
   if (!hasEvaluator(assignments,t,s)) return true;
   return getRow(progressRows,t,s)?.status==="완료";
@@ -3474,8 +3782,9 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                     if(seasons.find(s=>s.id===sid)){showToast("이미 존재하는 시즌입니다.");return;}
                     if(!window.confirm(`"${newYear}년 메가라인 ${newPeriod} 역량평가"를 시작하시겠습니까?`)) return;
                     const cs=seasons.find(s=>s.id===currentSeasonId);
-                    startNewSeason(newYear,newPeriod,carryOverKpi&&cs?cs.id:null);
-                    showToast(`${newYear}년 ${newPeriod} 시즌이 시작되었습니다.`+(carryOverKpi&&cs?" KPI/성장평가 항목이 이월되었습니다.":""));
+                    startNewSeason(newYear,newPeriod,carryOverKpi&&cs?cs.id:null).then(ok=>{
+                      if(ok) showToast(`${newYear}년 ${newPeriod} 시즌이 시작되었습니다.`+(carryOverKpi&&cs?" KPI/성장평가 항목이 이월되었습니다.":""));
+                    });
                   }}>▶ 새 시즌 시작</Btn>
                 </div>
               </div>
@@ -4963,52 +5272,46 @@ function App() {
     loadData();
   }, []);
 
-  // ── 인메모리 상태 → Firestore 자동 동기화 (디바운스 1.5초) ──
+  // ── 인메모리 상태 → Firestore 자동 저장 ──
+  // FS.save 가 1.5초 디바운스 후 "처음 읽은 서버 값 대비 내가 바꾼 부분만" 저장한다.
+  // (로드 직후에는 바뀐 게 없어 아무것도 쓰지 않고, 다른 사람이 저장한 항목은 덮어쓰지 않는다)
+  useEffect(()=>{ if(storageLoaded) window.FS.save("scores",{data:scores}); },[scores,storageLoaded]);
+  useEffect(()=>{ if(storageLoaded) window.FS.save("progress",{data:progressRows}); },[progressRows,storageLoaded]);
+  useEffect(()=>{ if(storageLoaded) window.FS.save("essays",{data:essayAnswers}); },[essayAnswers,storageLoaded]);
+  useEffect(()=>{ if(storageLoaded) window.FS.save("users",{data:users}); },[users,storageLoaded]);
+  useEffect(()=>{ if(storageLoaded) window.FS.save("people",{data:allPeople}); },[allPeople,storageLoaded]);
+  useEffect(()=>{ if(storageLoaded) window.FS.save("kpi",{kpiItems,kpiApproval,kpiSelfText,achScores,achProgress}); },[kpiItems,kpiApproval,kpiSelfText,achScores,achProgress,storageLoaded]);
+  useEffect(()=>{ if(storageLoaded) window.FS.save("growth",{growthSelections,growthOptions}); },[growthSelections,growthOptions,storageLoaded]);
+  useEffect(()=>{ if(storageLoaded) window.FS.save("kpiTemplate",kpiTemplate); },[kpiTemplate,storageLoaded]);
+  useEffect(()=>{ if(storageLoaded) window.FS.save("contributions",{contributions}); },[contributions,storageLoaded]);
+
+  // 같은 진행 행을 여러 평가자가 동시에 제출해 병합될 때, 현재 평가자 배정 기준으로 상태·진행률 재계산
   useEffect(()=>{
-    if(!storageLoaded) return;
-    const t=setTimeout(()=>{ window.FS.set("scores",{data:scores}); },1500);
-    return()=>clearTimeout(t);
-  },[scores,storageLoaded]);
+    window.FS.resolvers = {
+      "progress:data": row=>fixMergedProgressRow(row,getEvaluators(assignments,row.targetEmpNo,row.stage),"본인진단"),
+      "kpi:achProgress": row=>fixMergedProgressRow(row,getEvaluators(achAssignments,row.targetEmpNo,row.stage),"자기진단"),
+    };
+  },[assignments,achAssignments]);
+
+  // 저장 실패 알림 + 아직 저장 안 된 변경이 있으면 창 닫기 전에 경고
   useEffect(()=>{
-    if(!storageLoaded) return;
-    const t=setTimeout(()=>{ window.FS.set("progress",{data:progressRows}); },1500);
-    return()=>clearTimeout(t);
-  },[progressRows,storageLoaded]);
-  useEffect(()=>{
-    if(!storageLoaded) return;
-    const t=setTimeout(()=>{ window.FS.set("essays",{data:essayAnswers}); },1500);
-    return()=>clearTimeout(t);
-  },[essayAnswers,storageLoaded]);
-  useEffect(()=>{
-    if(!storageLoaded) return;
-    const t=setTimeout(()=>{ window.FS.set("users",{data:users}); },1500);
-    return()=>clearTimeout(t);
-  },[users,storageLoaded]);
-  useEffect(()=>{
-    if(!storageLoaded) return;
-    const t=setTimeout(()=>{ window.FS.set("people",{data:allPeople}); },1500);
-    return()=>clearTimeout(t);
-  },[allPeople,storageLoaded]);
-  useEffect(()=>{
-    if(!storageLoaded) return;
-    const t=setTimeout(()=>{ window.FS.set("kpi",{kpiItems,kpiApproval,kpiSelfText,achScores,achProgress}); },1500);
-    return()=>clearTimeout(t);
-  },[kpiItems,kpiApproval,kpiSelfText,achScores,achProgress,storageLoaded]);
-  useEffect(()=>{
-    if(!storageLoaded) return;
-    const t=setTimeout(()=>{ window.FS.set("growth",{growthSelections,growthOptions}); },1500);
-    return()=>clearTimeout(t);
-  },[growthSelections,growthOptions,storageLoaded]);
-  useEffect(()=>{
-    if(!storageLoaded) return;
-    const t=setTimeout(()=>{ window.FS.set("kpiTemplate",kpiTemplate); },1500);
-    return()=>clearTimeout(t);
-  },[kpiTemplate,storageLoaded]);
-  useEffect(()=>{
-    if(!storageLoaded) return;
-    const t=setTimeout(()=>{ window.FS.set("contributions",{contributions}); },1500);
-    return()=>clearTimeout(t);
-  },[contributions,storageLoaded]);
+    const onSave = e => {
+      const d = (e&&e.detail)||{};
+      if (d.type==="error") setToast("⚠️ 저장이 지연되고 있습니다. 인터넷 연결을 확인해 주세요. (자동으로 계속 다시 시도 중)");
+      else if (d.type==="set-error") setToast("⚠️ 설정 저장에 실패했습니다. 잠시 후 다시 저장해 주세요.");
+      else if (d.type==="recovered") { setToast("✅ 밀려 있던 변경 사항이 저장되었습니다."); setTimeout(()=>setToast(""),3000); }
+    };
+    const onBeforeUnload = e => { if (window.FS.hasUnsaved()) { window.FS.flush(); e.preventDefault(); e.returnValue = ""; } };
+    const onHidden = () => { if (document.visibilityState==="hidden") window.FS.flush(); };
+    window.addEventListener("fs-save",onSave);
+    window.addEventListener("beforeunload",onBeforeUnload);
+    document.addEventListener("visibilitychange",onHidden);
+    return ()=>{
+      window.removeEventListener("fs-save",onSave);
+      window.removeEventListener("beforeunload",onBeforeUnload);
+      document.removeEventListener("visibilitychange",onHidden);
+    };
+  },[]);
 
   const activePeople = allPeople.filter(p=>p.empStatus==="재직");
   const activeTargets = activePeople.filter(p=>p.empNo.startsWith("a"));
@@ -5086,8 +5389,23 @@ function App() {
     };
     reader.readAsText(file);
   };
-  const deleteSeason = (seasonId) => {
+  // 시즌 작업(마감·시작·해제·현재 시즌 삭제)은 지금 화면의 데이터로 보관/초기화하므로, 실행 전에
+  // 내 변경을 모두 저장하고 그 사이 다른 사람이 저장한 내용이 있으면 실행하지 않고 새로고침을 안내한다.
+  const ensureFreshForSeasonOp = async () => {
+    try {
+      if (await window.FS.isStale(["scores","progress","essays","kpi","growth"])) {
+        window.alert("다른 사용자가 저장한 최신 내용이 있습니다.\n최신 데이터를 반영하려면 새로고침(F5) 후 다시 실행해 주세요.\n(이번 작업은 실행하지 않았습니다.)");
+        return false;
+      }
+      return true;
+    } catch(e) {
+      window.alert("서버와 연결을 확인하지 못해 시즌 작업을 실행하지 않았습니다.\n잠시 후 다시 시도해 주세요.");
+      return false;
+    }
+  };
+  const deleteSeason = async (seasonId) => {
     const isCurrentSeason = seasonId === currentSeasonId;
+    if (isCurrentSeason && !(await ensureFreshForSeasonOp())) return;
     setSeasons(prev=>{
       const next=prev.filter(s=>s.id!==seasonId);
       try{localStorage.setItem("hr_seasons",JSON.stringify(next));}catch(e){}
@@ -5127,7 +5445,8 @@ function App() {
     if(adminViewSeasonId===seasonId) setAdminViewSeasonId(currentSeasonId);
     showToast("시즌이 삭제되었습니다.");
   };
-  const reopenSeason = (seasonId) => {
+  const reopenSeason = async (seasonId) => {
+    if (!(await ensureFreshForSeasonOp())) return;
     // 아카이브에서 데이터 복원
     const archived = seasonArchive[seasonId];
     if (archived) {
@@ -5156,7 +5475,8 @@ function App() {
     try{localStorage.setItem("hr_current_season_id",seasonId);}catch(e){}
     showToast("시즌 마감이 해제되었습니다.");
   };
-  const closeSeason = (seasonId) => {
+  const closeSeason = async (seasonId) => {
+    if (!(await ensureFreshForSeasonOp())) return;
     const archived = {assignments,progressRows,scores,essayAnswers,
       kpiItems,kpiApproval,kpiSelfText,achScores,achProgress,growthSelections};
     setSeasonArchive(prev=>{
@@ -5173,7 +5493,8 @@ function App() {
   };
   // carryOverFromSeasonId를 넘기면 그 시즌(보통 방금 마감한 시즌)의 KPI 항목·성장평가 항목을
   // "내용만" 새 시즌으로 복사한다. 승인상태·점수·완료여부는 항상 새로 시작한다.
-  const startNewSeason = (year,period,carryOverFromSeasonId) => {
+  const startNewSeason = async (year,period,carryOverFromSeasonId) => {
+    if (!(await ensureFreshForSeasonOp())) return false;
     const ns = makeSeason(year,period);
     setSeasons(prev=>{const next=[...prev,ns];try{localStorage.setItem("hr_seasons",JSON.stringify(next));}catch(e){}return next;});
     setCurrentSeasonId(ns.id);
@@ -5206,6 +5527,7 @@ function App() {
       setGrowthSelections({});
     }
     try{localStorage.removeItem("hr_assignments");localStorage.removeItem("hr_weights");}catch(e){}
+    return true;
   };
   const showToast = msg => { setToast(msg); setTimeout(()=>setToast(""),3500); };
   const logout = () => { setCurrentUser(null); showToast("로그아웃되었습니다."); };
