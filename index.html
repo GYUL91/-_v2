@@ -635,112 +635,6 @@ function getQStageAvg(scores,progressRows,targetEmpNo,stage,compTitle,qi) {
 }
 
 
-// ── 가중치 종합점수 ────────────────────────────────────────────────────────────
-// 편향도 조정 공통 엔진. triples: [{ev, target, stage, raw}]
-// 조정점수 = (해당 stage 전체 평가자×피평가자 점수의 평균) + ((평가자가 이 피평가자에게 준 점수 - 그 평가자가 자신이 평가한 모든 피평가자에게 준 점수의 평균) × 전체표준편차 ÷ 평가자표준편차)
-// stage 단위로 분리 계산 (동료평가/1차/2차/3차 등 평가군이 다르면 모수가 다르므로 섞지 않음). 개인별 점수 기반이며 그룹평균을 사용하지 않음.
-function computeBiasAdjGeneric(triples) {
-  function mean(arr){return arr.reduce(function(a,b){return a+b;},0)/arr.length;}
-  function stdevp(arr){var m=mean(arr);return Math.sqrt(arr.reduce(function(a,b){return a+Math.pow(b-m,2);},0)/arr.length);}
-  var byStage={};
-  triples.forEach(function(r){ (byStage[r.stage]=byStage[r.stage]||[]).push(r); });
-  var result={}; // result[target][stage][ev] = {raw,adjusted,evMean,evStd,ovMean,ovStd}
-  Object.keys(byStage).forEach(function(stage){
-    var recs=byStage[stage];
-    var ovMean=mean(recs.map(function(r){return r.raw;}));
-    var ovStd=stdevp(recs.map(function(r){return r.raw;}));
-    var byEv={};
-    recs.forEach(function(r){ (byEv[r.ev]=byEv[r.ev]||[]).push(r); });
-    Object.keys(byEv).forEach(function(ev){
-      var evRecs=byEv[ev];
-      var evMean=mean(evRecs.map(function(r){return r.raw;}));
-      var evStd=stdevp(evRecs.map(function(r){return r.raw;}));
-      evRecs.forEach(function(r){
-        var adjusted=evStd>0?+(ovMean+(r.raw-evMean)*ovStd/evStd).toFixed(1):r.raw;
-        if(!result[r.target]) result[r.target]={};
-        if(!result[r.target][stage]) result[r.target][stage]={};
-        result[r.target][stage][ev]={raw:r.raw,adjusted:adjusted,evMean:+evMean.toFixed(1),evStd:+evStd.toFixed(2),ovMean:+ovMean.toFixed(1),ovStd:+ovStd.toFixed(2)};
-      });
-    });
-  });
-  return result;
-}
-
-// 역량평가 편향도 조정 (업적평가와 완전히 분리된 데이터만 사용)
-function computeCompetencyBiasAdj(scores,progressRows,activeTargets,leaderCompetencies,memberCompetencies) {
-  var triples=[];
-  activeTargets.forEach(function(tgt){
-    var comps=getComps(getPerson(tgt.empNo).title,leaderCompetencies,memberCompetencies);
-    STAGES.forEach(function(st){
-      var row=getRow(progressRows,tgt.empNo,st);
-      var evs=row?.completedBy||[];
-      evs.forEach(function(ev){
-        var t=0,ok=true;
-        for(var ci=0;ci<comps.length;ci++){
-          var comp=comps[ci];
-          if(comp.type==="essay"){var s=scores[SK(tgt.empNo,st,ev,comp.title,"essay")];if(s==null){ok=false;break;}t+=s;}
-          else{var vs=(comp.questions||[]).map(function(_,qi){return scores[SK(tgt.empNo,st,ev,comp.title,qi)];}).filter(function(v){return v!=null;});if(vs.length!==(comp.questions||[]).length){ok=false;break;}t+=vs.reduce(function(a,b){return a+b;},0);}
-        }
-        if(ok) triples.push({ev:ev,target:tgt.empNo,stage:st,raw:t});
-      });
-    });
-  });
-  return computeBiasAdjGeneric(triples);
-}
-
-// 업적평가 편향도 조정 (역량평가와 완전히 분리된 데이터만 사용)
-function computeAchievementBiasAdj(achScores,achProgress,kpiItems,activeTargets) {
-  var triples=[];
-  activeTargets.forEach(function(tgt){
-    var items=kpiItems[tgt.empNo]||[];
-    if(!items.length) return;
-    ACH_EVAL_STAGES.forEach(function(st){
-      var row=getAchRow(achProgress,tgt.empNo,st);
-      var evs=row?.completedBy||[];
-      evs.forEach(function(ev){
-        var t=0,ok=true;
-        for(var ii=0;ii<items.length;ii++){
-          var v=achScores[SKA(tgt.empNo,st,ev,items[ii].id)];
-          if(v==null){ok=false;break;}
-          t+=v;
-        }
-        if(ok) triples.push({ev:ev,target:tgt.empNo,stage:st,raw:t});
-      });
-    });
-  });
-  return computeBiasAdjGeneric(triples);
-}
-
-function getWeightedTotal(scores,progressRows,targetEmpNo,competencies,weights) {
-  const maxTotal = competencies.filter(c=>c.type!=="essay").reduce((a,c)=>a+(c.questions?.length||0)*4,0)
-    + competencies.filter(c=>c.type==="essay").reduce((a,c)=>a+(c.maxScore||30),0);
-  if(!maxTotal) return null;
-  const allSt = ["본인진단",...STAGES];
-  let wsum=0, wtotal=0;
-  for(const st of allSt){
-    const w=weights[st]||0; if(!w) continue;
-    const sdRow=getRow(progressRows,targetEmpNo,"본인진단");
-    const evs=st==="본인진단"
-      ?(sdRow?.status==="완료"?[targetEmpNo]:[])
-      :(getRow(progressRows,targetEmpNo,st)?.completedBy||[]);
-    if(!evs.length) continue;
-    const totals=evs.map(ev=>{
-      let t=0,ok=true;
-      for(const comp of competencies){
-        if(comp.type==="essay"){const s=scores[SK(targetEmpNo,st,ev,comp.title,"essay")];if(s==null){ok=false;break;}t+=s;}
-        else{const vs=(comp.questions||[]).map((_,qi)=>scores[SK(targetEmpNo,st,ev,comp.title,qi)]).filter(v=>v!=null);if(vs.length!==(comp.questions||[]).length){ok=false;break;}t+=vs.reduce((a,b)=>a+b,0);}
-      }
-      return ok?t:null;
-    }).filter(v=>v!==null);
-    if(!totals.length) continue;
-    const groupAvg=totals.reduce((a,b)=>a+b,0)/totals.length;
-    wsum+=groupAvg*(w/100); wtotal+=w;
-  }
-  if(!wtotal) return null;
-  return +wsum.toFixed(1);
-}
-
-
 // ── 업적평가 상수 ──────────────────────────────────────────────────────────────
 const ACH_EVAL_STAGES = ["1차평가","2차평가","3차평가"];
 const KPI_CONFIRM_STAGES = ["1차컨펌","2차컨펌","최종컨펌"];
@@ -890,27 +784,454 @@ function getKpiConfirmStageForUser(kpiApproval,kpiChain,empNo,evaluatorEmpNo){
   if((chain[stage]||[]).includes(evaluatorEmpNo)) return stage;
   return null;
 }
-function getAchWeightedTotal(achScores,achProg,kpiItems,empNo,achWeights){
-  const items=kpiItems[empNo]||[];
-  if(!items.length) return null;
-  const wt=achWeights[empNo]!==undefined?achWeights[empNo]:{...ACH_WEIGHTS_DEFAULT};
-  let wsum=0,hasAny=false;
-  for(const st of["자기진단",...ACH_EVAL_STAGES]){
-    const w=wt[st]||0; if(!w) continue;
-    const sdRow=getAchRow(achProg,empNo,"자기진단");
-    const evs=st==="자기진단"?(sdRow?.status==="완료"?[empNo]:[]):(getAchRow(achProg,empNo,st)?.completedBy||[]);
-    if(!evs.length) continue;
-    const totals=evs.map(ev=>{
-      let t=0,ok=true;
-      for(const item of items){const s=achScores[SKA(empNo,st,ev,item.id)];if(s==null){ok=false;break;}t+=s;}
-      return ok?t:null;
-    }).filter(v=>v!==null);
-    if(!totals.length) continue;
-    const ga=totals.reduce((a,b)=>a+b,0)/totals.length;
-    wsum+=ga*(w/100); hasAny=true;
-  }
-  return hasAny?+wsum.toFixed(1):null;
+
+// ══ 점수 산출 (2027년 인사평가 설명 3·4쪽) ═══════════════════════════════════════
+// 원점수 ─(평가자 편향도 조정)→ 조정점수 ─(차수 평균 × 차수 가중치 합계 ÷ 만점 × 100)→ 환산점수
+// 최종점수 = 업적 환산점수 × 비율 + 역량 환산점수 × 비율 + 성장 + 공헌
+// 역량 결과 · 업적 결과 · 최종 결과 화면과 엑셀 다운로드가 모두 이 계산 하나를 쓴다 (화면마다 따로 계산하지 말 것).
+
+// 소수 첫째 자리 반올림 — 엑셀 ROUND 와 같은 결과. toFixed(1)은 60.35 → 60.3 처럼 이진수 오차로 내려가는 경우가 있어 점수에 쓰지 않는다.
+function round1(x) {
+  if (x==null||!isFinite(x)) return x;
+  const s = Math.abs(x).toPrecision(15);
+  const r = /e/i.test(s) ? Math.round(Math.abs(x)*10)/10 : Number(Math.round(Number(s+"e1"))+"e-1");
+  return x<0&&r ? -r : r;
 }
+const avgOf = arr => arr.reduce((a,b)=>a+b,0)/arr.length;
+function biasStat(arr) {   // 건수 · 평균 · 표준편차(모집단, 엑셀 STDEV.P)
+  const mean = avgOf(arr);
+  return {n:arr.length,mean,std:Math.sqrt(avgOf(arr.map(v=>(v-mean)*(v-mean))))};
+}
+
+// 평가자 편향도 조정:  조정점수 = 전체 평균 + (원점수 − 평가자 평균) × 전체 표준편차 ÷ 평가자 표준편차
+//  · 평가자 평균·표준편차 = 그 평가자가 매긴 점수 전부 (동료·1차·2차·3차 구분 없이, 평가한 사람 모두) → 평가자마다 다르게 조정된다
+//  · 전체 평균·표준편차 = 같은 평가(업적 또는 역량)에서 모든 평가자가 매긴 점수 전부. 업적과 역량은 섞지 않고, 자기평가는 넣지 않는다
+//  · 평가자 표준편차가 0이면(1건만 평가했거나 모두 같은 점수) 나눌 수 없으므로 원점수를 그대로 쓴다
+//  · 사람마다 만점이 다르면(리더/팀원 문항 수가 다른 경우 등) 100점 기준으로 맞춰 비교한 뒤 그 사람 만점으로 되돌린다
+const BIAS_ZERO_STD = 0.000001;
+function computeBias(ratings) {   // ratings: [{ev,target,stage,raw,max}]
+  const mixed = new Set(ratings.map(r=>r.max)).size>1;
+  const list = ratings.map(r=>({...r,x:mixed?r.raw/r.max*100:r.raw}));
+  const ov = list.length ? biasStat(list.map(r=>r.x)) : {n:0,mean:null,std:null};
+  const byEv = {}, evs = {};
+  list.forEach(r=>{ (byEv[r.ev]=byEv[r.ev]||[]).push(r.x); });
+  Object.keys(byEv).forEach(ev=>{ evs[ev]=biasStat(byEv[ev]); });
+  list.forEach(r=>{
+    const e = evs[r.ev];
+    r.kept = e.std<BIAS_ZERO_STD;   // 조정 없이 원점수 유지
+    const y = r.kept ? r.x : ov.mean+(r.x-e.mean)*ov.std/e.std;
+    r.adjusted = r.kept ? r.raw : round1(mixed?y*r.max/100:y);
+  });
+  return {ratings:list,ov,evs,mixed,fullScore:mixed?100:(list[0]?.max??null)};
+}
+
+// 평가자 1명이 준 총점(원점수). 빠진 문항이 있으면 null → 집계하지 않음
+function getCompRawTotal(scores,target,stage,ev,comps) {
+  let sum = 0;
+  for (const c of comps) {
+    const keys = c.type==="essay" ? ["essay"] : (c.questions||[]).map((_,qi)=>qi);
+    for (const k of keys) { const v=scores[SK(target,stage,ev,c.title,k)]; if(v==null) return null; sum+=Number(v); }
+  }
+  return sum;
+}
+function getAchRawTotal(achScores,target,stage,ev,items) {
+  let sum = 0;
+  for (const it of items) { const v=achScores[SKA(target,stage,ev,it.id)]; if(v==null) return null; sum+=Number(v); }
+  return sum;
+}
+const getCompMax = comps => comps.reduce((a,c)=>a+(c.type==="essay"?(c.maxScore||30):(c.questions?.length||0)*4),0);
+const getAchMax = items => items.reduce((a,it)=>a+(Number(it.weight)||0),0);
+
+const SCORE_KINDS = {
+  ach:  {label:"업적",self:"자기진단",stages:ACH_EVAL_STAGES},
+  comp: {label:"역량",self:"본인진단",stages:STAGES},
+};
+// 업적(ach) 또는 역량(comp) 하나의 산출 내역.  d 에 필요한 값
+//   공통 activeTargets / 업적 achScores·achProgress·achAssignments·kpiItems·achWeights / 역량 scores·progressRows·assignments·leaderCompetencies·memberCompetencies·weights
+function buildKindScores(kind,d) {
+  const {label,self,stages} = SCORE_KINDS[kind];
+  const isAch = kind==="ach", ratings = [], asg = isAch?d.achAssignments:d.assignments;
+  const people = d.activeTargets.map(t=>{
+    const items = isAch ? (d.kpiItems[t.empNo]||[]) : getComps(t.title,d.leaderCompetencies,d.memberCompetencies);
+    const max = isAch ? getAchMax(items) : getCompMax(items);
+    const wts = isAch ? ((d.achWeights||{})[t.empNo]||ACH_WEIGHTS_DEFAULT) : getPersonWeights(d.weights||{},t.empNo);
+    const sts = [self,...stages].map(stage=>{
+      const row = isAch ? getAchRow(d.achProgress,t.empNo,stage) : getRow(d.progressRows,t.empNo,stage);
+      const isSelf = stage===self;
+      const done = isSelf ? (row?.status==="완료"?[t.empNo]:[]) : [...new Set(row?.completedBy||[])];
+      const evs = [], lost = [];   // lost = 제출했지만 점수가 빠진 항목이 있어 집계하지 않는 평가자 (제출한 뒤 평가항목·KPI가 바뀐 경우 등)
+      done.forEach(ev=>{
+        const raw = !max ? null : isAch ? getAchRawTotal(d.achScores,t.empNo,stage,ev,items) : getCompRawTotal(d.scores,t.empNo,stage,ev,items);
+        if (raw===null) lost.push(ev); else evs.push({ev,raw});
+      });
+      if (!isSelf) evs.forEach(e=>ratings.push({ev:e.ev,target:t.empNo,stage,raw:e.raw,max}));
+      return {stage,isSelf,w:Number(wts[stage])||0,evs,lost,closed:row?.status==="완료",noEv:!isSelf&&!!asg&&!hasEvaluator(asg,t.empNo,stage)};
+    });
+    return {empNo:t.empNo,name:t.name,dept:t.dept,title:t.title,max,stages:sts};
+  });
+  const bias = computeBias(ratings);
+  const find = {};
+  bias.ratings.forEach(r=>{ find[r.target+"|"+r.stage+"|"+r.ev]=r; });
+  people.forEach(p=>{
+    p.stages.forEach(s=>{
+      s.evs.forEach(e=>{ e.r=s.isSelf?null:find[p.empNo+"|"+s.stage+"|"+e.ev]; e.adjusted=e.r?e.r.adjusted:e.raw; });   // 자기평가는 조정하지 않음
+      s.rawAvg = s.evs.length ? avgOf(s.evs.map(e=>e.raw)) : null;
+      s.adjAvg = s.evs.length ? avgOf(s.evs.map(e=>e.adjusted)) : null;
+    });
+    // 평가가 끝나지 않은 차수는 0점으로 들어간다(가중치를 다시 나누지 않음) → open 에 담아 화면과 엑셀에서 알려 준다
+    const used = p.stages.filter(s=>s.w>0&&s.evs.length);
+    const total = key => used.length ? round1(used.reduce((a,s)=>a+s[key]*s.w/100,0)) : null;
+    p.rawTotal = total("rawAvg");   p.adjTotal = total("adjAvg");
+    p.rawPct = p.rawTotal===null ? null : p.rawTotal/p.max*100;
+    p.adjPct = p.adjTotal===null ? null : p.adjTotal/p.max*100;   // 환산점수 (표시할 때만 소수 첫째 자리 반올림)
+    p.wtSum = p.stages.reduce((a,s)=>a+s.w,0);
+    p.open = p.stages.filter(s=>s.w>0&&(!s.evs.length||!s.closed||s.lost.length))
+      .map(s=>s.stage+(s.evs.length?"(일부)":s.lost.length?"(점수 누락)":s.noEv?"(평가자 없음)":""));
+  });
+  addRanks(people,p=>p.adjPct,"rank");
+  return {kind,label,self,stageNames:stages,...bias,people,byEmp:Object.fromEntries(people.map(p=>[p.empNo,p]))};
+}
+// 순위: 같은 점수는 같은 순위(엑셀 RANK 와 동일), 점수가 없으면 null
+function addRanks(list,val,key) {
+  list.forEach(p=>{ const v=val(p); p[key]=v==null?null:1+list.filter(q=>val(q)!=null&&val(q)>v).length; });
+}
+const byRank = (a,b) => (a.rank??9999)-(b.rank??9999);
+
+// 최종: 업적·역량 환산점수 × 반영비율 + 성장 + 공헌.  d 에 finalWeights·growthSelections·contributions 추가
+function buildScoreModel(d) {
+  const ach = buildKindScores("ach",d), comp = buildKindScores("comp",d);
+  const mix = (a,c,fw) => a!=null&&c!=null ? round1(a*fw.ach/100+c*fw.comp/100) : round1(a!=null?a:c);   // 한쪽만 있으면 그 점수
+  const persons = d.activeTargets.map(t=>{
+    const a = ach.byEmp[t.empNo], c = comp.byEmp[t.empNo];
+    const w = (d.finalWeights||{})[t.empNo]||{ach:50,comp:50};
+    const fw = {ach:Number(w.ach)||0,comp:Number(w.comp)||0};
+    const g = (d.growthSelections||{})[t.empNo]||{};
+    const growth = g.status==="완료"&&g.score!=null&&g.selfDiagStatus!=="미완료" ? Number(g.score) : null;
+    const contrib = (d.contributions||{})[t.empNo]!=null ? Number(d.contributions[t.empNo]) : null;
+    const base = mix(a.adjPct,c.adjPct,fw), baseRaw = mix(a.rawPct,c.rawPct,fw), add = (growth||0)+(contrib||0);
+    return {empNo:t.empNo,name:t.name,dept:t.dept,title:t.title,ach:a,comp:c,fw,growth,contrib,base,baseRaw,
+      final:base==null?null:round1(base+add),finalRaw:baseRaw==null?null:round1(baseRaw+add)};   // Raw = 편향도 조정을 안 했을 때(비교용)
+  });
+  addRanks(persons,p=>p.final,"rank");
+  addRanks(persons,p=>p.finalRaw,"rankRaw");
+  return {ach,comp,persons,byEmp:Object.fromEntries(persons.map(p=>[p.empNo,p]))};
+}
+
+// ══ 점수 산출 엑셀(.xlsx) — 외부 라이브러리 없이 수식·서식이 들어간 파일을 직접 만든다 ═══════
+const xlsxCol = n => { let s=""; for(;n>0;n=Math.floor((n-1)/26)) s=String.fromCharCode(65+(n-1)%26)+s; return s; };   // 1 → A
+const xlsxEsc = v => String(v).replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\ufffe\uffff]/g,"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+function zipStore(files) {   // [[파일명, 문자열]] → 압축 없는 ZIP 조각들(Uint8Array[])
+  const enc = new TextEncoder(), table = [];
+  for (let n=0;n<256;n++) { let c=n; for (let k=0;k<8;k++) c=c&1?0xEDB88320^(c>>>1):c>>>1; table.push(c>>>0); }
+  const crc32 = b => { let c=0xFFFFFFFF; for (let i=0;i<b.length;i++) c=table[(c^b[i])&255]^(c>>>8); return (c^0xFFFFFFFF)>>>0; };
+  const bin = (...f) => { const b=[]; f.forEach(([size,v])=>{ for(let i=0;i<size;i++) b.push((v>>>(8*i))&255); }); return Uint8Array.from(b); };
+  const t = new Date(), date = (t.getFullYear()-1980)<<9|(t.getMonth()+1)<<5|t.getDate(), time = t.getHours()<<11|t.getMinutes()<<5|t.getSeconds()>>1;
+  const body = [], dir = []; let pos = 0, dirSize = 0;
+  files.forEach(([name,text])=>{
+    const nm = enc.encode(name), data = enc.encode(text);
+    const common = [[2,20],[2,0x0800],[2,0],[2,time],[2,date],[4,crc32(data)],[4,data.length],[4,data.length],[2,nm.length],[2,0]];
+    const head = bin([4,0x04034b50],...common);
+    dir.push(bin([4,0x02014b50],[2,20],...common,[2,0],[2,0],[2,0],[4,0],[4,pos]),nm);
+    dirSize += 46+nm.length;
+    body.push(head,nm,data);
+    pos += head.length+nm.length+data.length;
+  });
+  return [...body,...dir,bin([4,0x06054b50],[2,0],[2,0],[2,files.length],[2,files.length],[4,dirSize],[4,pos],[2,0])];
+}
+function xlsxCreate() {
+  const fonts=[],fills=['<fill><patternFill patternType="none"/></fill>','<fill><patternFill patternType="gray125"/></fill>'];
+  const borders=['<border><left/><right/><top/><bottom/><diagonal/></border>'],fmts=[],xfs=[],styles={},sheets=[];
+  const idx = (arr,x) => { const i=arr.indexOf(x); return i>=0?i:arr.push(x)-1; };
+  // 서식 {b 굵게, sz 크기, c 글자색, bg 배경색, nf 표시형식, h 가로맞춤, wrap 줄바꿈, bd 테두리} → 서식 번호
+  const style = (o={}) => {
+    const key = JSON.stringify(o);
+    if (styles[key]!==undefined) return styles[key];
+    const font = idx(fonts,`<font>${o.b?"<b/>":""}<sz val="${o.sz||10}"/><color rgb="FF${o.c||"000000"}"/><name val="맑은 고딕"/><family val="3"/><charset val="129"/></font>`);
+    const fill = o.bg ? idx(fills,`<fill><patternFill patternType="solid"><fgColor rgb="FF${o.bg}"/><bgColor indexed="64"/></patternFill></fill>`) : 0;
+    const line = s => `<${s} style="thin"><color rgb="FFBFBFBF"/></${s}>`;
+    const border = o.bd ? idx(borders,`<border>${["left","right","top","bottom"].map(line).join("")}<diagonal/></border>`) : 0;
+    const nf = o.nf ? 164+idx(fmts,o.nf) : 0;
+    xfs.push(`<xf numFmtId="${nf}" fontId="${font}" fillId="${fill}" borderId="${border}" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="${o.h||"general"}" vertical="center"${o.wrap?' wrapText="1"':""}/></xf>`);
+    return styles[key]=xfs.length-1;
+  };
+  style();   // 0번 = 기본 서식
+  const sheet = name => {
+    const sh = {name,rows:{},merges:[],heights:{},widths:[],freeze:null,filter:null,titles:null,tall:0};   // tall: 인쇄할 때 세로 쪽수(0 = 자동)
+    sh.set = (r,c,v,st,f) => { (sh.rows[r]=sh.rows[r]||{})[c]={v,st:st||0,f}; };   // f 가 있으면 수식이고 v 는 미리 계산해 둔 값(제한된 보기에서도 보이도록)
+    sheets.push(sh);
+    return sh;
+  };
+  const cellXml = (ref,{v,st,f}) => {
+    const fx = f ? `<f>${xlsxEsc(f)}</f>` : "", empty = v===null||v===undefined||v==="";
+    if (empty&&!f) return `<c r="${ref}" s="${st}"/>`;
+    if (typeof v==="number") return `<c r="${ref}" s="${st}">${fx}<v>${v}</v></c>`;
+    return f ? `<c r="${ref}" s="${st}" t="str">${fx}<v>${xlsxEsc(empty?"":v)}</v></c>`
+             : `<c r="${ref}" s="${st}" t="inlineStr"><is><t xml:space="preserve">${xlsxEsc(v)}</t></is></c>`;
+  };
+  const sheetXml = (sh,i) => {
+    const nums = o => Object.keys(o).map(Number).sort((a,b)=>a-b);
+    const rows = nums(sh.rows).map(r=>`<row r="${r}"${sh.heights[r]?` ht="${sh.heights[r]}" customHeight="1"`:""}>${nums(sh.rows[r]).map(c=>cellXml(xlsxCol(c)+r,sh.rows[r][c])).join("")}</row>`).join("");
+    const pane = sh.freeze ? `<pane xSplit="${sh.freeze[1]}" ySplit="${sh.freeze[0]}" topLeftCell="${xlsxCol(sh.freeze[1]+1)}${sh.freeze[0]+1}" activePane="bottomRight" state="frozen"/><selection pane="bottomRight"/>` : "";
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr>`
+      +`<sheetViews><sheetView showGridLines="0"${i===0?' tabSelected="1"':""} workbookViewId="0">${pane}</sheetView></sheetViews><sheetFormatPr defaultRowHeight="16.5"/>`
+      +`<cols>${sh.widths.map((w,c)=>`<col min="${c+1}" max="${c+1}" width="${w}" customWidth="1"/>`).join("")}</cols><sheetData>${rows}</sheetData>`
+      +(sh.filter?`<autoFilter ref="${sh.filter}"/>`:"")
+      +(sh.merges.length?`<mergeCells count="${sh.merges.length}">${sh.merges.map(m=>`<mergeCell ref="${m}"/>`).join("")}</mergeCells>`:"")
+      +`<pageMargins left="0.4" right="0.4" top="0.5" bottom="0.5" header="0.3" footer="0.3"/><pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="${sh.tall}"/></worksheet>`;
+  };
+  const build = () => {
+    const X = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>', P = "http://schemas.openxmlformats.org/", CT = "application/vnd.openxmlformats-officedocument.spreadsheetml.";
+    const abs = ref => ref.replace(/([A-Z]+)(\d+)/g,"$$$1$$$2");
+    const names = sheets.flatMap((sh,i)=>[
+      sh.filter&&`<definedName name="_xlnm._FilterDatabase" localSheetId="${i}" hidden="1">'${sh.name}'!${abs(sh.filter)}</definedName>`,
+      sh.titles&&`<definedName name="_xlnm.Print_Titles" localSheetId="${i}">'${sh.name}'!${sh.titles}</definedName>`]).filter(Boolean);
+    return zipStore([
+      ["[Content_Types].xml",`${X}<Types xmlns="${P}package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="${CT}sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="${CT}styles+xml"/>${sheets.map((_,i)=>`<Override PartName="/xl/worksheets/sheet${i+1}.xml" ContentType="${CT}worksheet+xml"/>`).join("")}</Types>`],
+      ["_rels/.rels",`${X}<Relationships xmlns="${P}package/2006/relationships"><Relationship Id="rId1" Type="${P}officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+      ["xl/workbook.xml",`${X}<workbook xmlns="${P}spreadsheetml/2006/main" xmlns:r="${P}officeDocument/2006/relationships"><bookViews><workbookView xWindow="0" yWindow="0" windowWidth="28800" windowHeight="15000"/></bookViews><sheets>${sheets.map((sh,i)=>`<sheet name="${xlsxEsc(sh.name)}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join("")}</sheets>${names.length?`<definedNames>${names.join("")}</definedNames>`:""}<calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>`],
+      ["xl/_rels/workbook.xml.rels",`${X}<Relationships xmlns="${P}package/2006/relationships">${sheets.map((_,i)=>`<Relationship Id="rId${i+1}" Type="${P}officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join("")}<Relationship Id="rId${sheets.length+1}" Type="${P}officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`],
+      ["xl/styles.xml",`${X}<styleSheet xmlns="${P}spreadsheetml/2006/main">${fmts.length?`<numFmts count="${fmts.length}">${fmts.map((f,i)=>`<numFmt numFmtId="${164+i}" formatCode="${xlsxEsc(f)}"/>`).join("")}</numFmts>`:""}<fonts count="${fonts.length}">${fonts.join("")}</fonts><fills count="${fills.length}">${fills.join("")}</fills><borders count="${borders.length}">${borders.join("")}</borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="${xfs.length}">${xfs.join("")}</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`],
+      ...sheets.map((sh,i)=>[`xl/worksheets/sheet${i+1}.xml`,sheetXml(sh,i)]),
+    ]);
+  };
+  return {style,sheet,build};
+}
+
+// 점수 산출 엑셀: 읽는 법 → 평가점수 → 평가자별 편향도 → 업적/역량 종합 → 최종 점수.
+// m: buildScoreModel 결과(전체) 또는 {ach} / {comp} 하나.  info: {title, season, at}
+function buildScoreWorkbook(m,info) {
+  const bk = xlsxCreate(), kinds = [m.ach,m.comp].filter(Boolean), R0 = 6;   // 모든 표는 6행부터 데이터
+  const BG = {hdr:"1F3864",grp:"D9E1F2",ach:"FCE4D6",comp:"E2EFDA",ref:"EDEDED",key:"FFF2CC"};
+  const IN = "0000FF", LINK = "008000", SUB = "595959";   // 파랑 = 프로그램에서 가져온 값, 검정 = 수식, 초록 = 다른 시트를 가리키는 수식
+  const DIFF = "[Color10]+0.0;[Red]-0.0;0.0", DIFF2 = "[Color10]+0.00;[Red]-0.00;0.00";
+  const C = (o={}) => bk.style({h:"center",bd:1,...o}), T = (o={}) => bk.style({h:"left",...o});
+  const nz = v => v==null ? "-" : v;
+  const txt = (x,d) => { const a=Number(Math.round(Number(Math.abs(x).toPrecision(15)+"e"+d))+"e-"+d).toFixed(d); return x<0&&Number(a)?"-"+a:a; };   // 엑셀 TEXT(x,"0.00") 과 같은 글자
+
+  const guide = bk.sheet("읽는 법"); guide.tall = 1;
+  // 4행 = 묶음 제목, 5행 = 열 제목.  열 정의 {k 이름, t 제목, w 너비, g 묶음, bg 묶음색}
+  const table = (name,title,sub,defs,count,fixed,height) => {
+    const sh = bk.sheet(name), L = {}, no = {}, R1 = R0+Math.max(count,1)-1;
+    defs.forEach((d,i)=>{ L[d.k]=xlsxCol(i+1); no[d.k]=i+1; sh.widths.push(d.w); sh.set(5,i+1,d.t,C({b:1,c:"FFFFFF",bg:BG.hdr,wrap:1})); });
+    sh.set(1,1,title,T({b:1,sz:14,c:BG.hdr})); sh.set(2,1,sub,T({c:SUB}));
+    for (let i=0,j;i<defs.length;i=j) {
+      for (j=i;j<defs.length&&defs[j].g===defs[i].g;j++) sh.set(4,j+1,j===i?defs[i].g:null,C({b:1,bg:BG[defs[i].bg]||BG.grp,wrap:1}));
+      if (j-i>1) sh.merges.push(`${xlsxCol(i+1)}4:${xlsxCol(j)}4`);
+    }
+    sh.heights[4] = 21; sh.heights[5] = height||46;
+    sh.freeze = [5,fixed]; sh.titles = "$4:$5"; sh.filter = `A5:${xlsxCol(defs.length)}${R1}`;
+    return {sh,L,R1,put:(r,k,v,st,f)=>sh.set(r,no[k],v,st,f),at:(k,r)=>`$${L[k]}${r}`,abs:(k,r)=>`$${L[k]}$${r}`,own:k=>`$${L[k]}$${R0}:$${L[k]}$${R1}`,rng:k=>`'${name}'!$${L[k]}$${R0}:$${L[k]}$${R1}`,ref:(k,r)=>`'${name}'!${L[k]}${r}`};
+  };
+
+  // ── 평가점수: 평가 1건마다 원점수 → 조정점수 ──
+  const all = kinds.flatMap(K=>K.ratings.map(r=>({K,r}))), mixed = kinds.some(K=>K.mixed), X = mixed?"x":"raw";
+  const s = table("평가점수","평가 1건마다: 원점수 → 조정점수",
+    "조정점수 = 전체 평균 + (원점수 − 평가자 평균) × 전체 표준편차 ÷ 평가자 표준편차  (소수 첫째 자리 반올림)   ·   평가자 평균·표준편차는 그 평가자가 매긴 점수 전부(차수 구분 없이)로 계산, 업적·역량은 따로",[
+    {k:"no",t:"No",w:5,g:"평가 내용 (프로그램에서 가져온 값)"},{k:"kind",t:"평가\n구분",w:7,g:"평가 내용 (프로그램에서 가져온 값)"},
+    {k:"tNo",t:"피평가자\n사번",w:9,g:"평가 내용 (프로그램에서 가져온 값)"},{k:"tg",t:"피평가자",w:10,g:"평가 내용 (프로그램에서 가져온 값)"},
+    {k:"tt",t:"직위",w:9,g:"평가 내용 (프로그램에서 가져온 값)"},{k:"stage",t:"차수",w:9,g:"평가 내용 (프로그램에서 가져온 값)"},
+    {k:"eNo",t:"평가자\n사번",w:9,g:"평가 내용 (프로그램에서 가져온 값)"},{k:"ev",t:"평가자",w:10,g:"평가 내용 (프로그램에서 가져온 값)"},
+    {k:"max",t:"만점",w:6,g:"평가 내용 (프로그램에서 가져온 값)"},{k:"raw",t:"원점수",w:8,g:"평가 내용 (프로그램에서 가져온 값)"},
+    mixed&&{k:"x",t:"100점 기준\n원점수",w:10,g:"만점 맞추기",bg:"ref"},
+    {k:"n",t:"평가\n건수",w:7,g:"이 평가자가 매긴 점수 전부",bg:"ach"},{k:"em",t:"평가자\n평균",w:9,g:"이 평가자가 매긴 점수 전부",bg:"ach"},{k:"es",t:"평가자\n표준편차",w:9,g:"이 평가자가 매긴 점수 전부",bg:"ach"},
+    {k:"om",t:"전체\n평균",w:9,g:"같은 평가구분 전체",bg:"comp"},{k:"os",t:"전체\n표준편차",w:9,g:"같은 평가구분 전체",bg:"comp"},
+    {k:"adj",t:"조정점수",w:10,g:"결과",bg:"key"},{k:"d",t:"조정폭\n(조정−원)",w:10,g:"결과",bg:"key"},
+  ].filter(Boolean),all.length,4);
+  const rowOf = {};
+  all.forEach(({K,r},i)=>{
+    const n = R0+i, e = K.evs[r.ev], a = k=>s.at(k,n), tg = getPerson(r.target), same = `${s.own("kind")},${a("kind")}`, mine = `${same},${s.own("eNo")},${a("eNo")}`;
+    rowOf[K.kind+"|"+r.target+"|"+r.stage+"|"+r.ev] = n;
+    [["no",i+1],["kind",K.label],["tNo",r.target],["tg",tg.name],["tt",tg.title],["stage",r.stage],["eNo",r.ev],["ev",getPerson(r.ev).name],["max",r.max],["raw",r.raw]]
+      .forEach(([k,v])=>s.put(n,k,v,C({c:k==="no"?undefined:/No$/.test(k)?SUB:IN,b:k==="raw"?1:undefined})));
+    if (mixed) s.put(n,"x",r.x,C({nf:"0.00"}),K.mixed?`${a("raw")}/${a("max")}*100`:a("raw"));
+    s.put(n,"n",e.n,C({nf:"0"}),`COUNTIFS(${mine})`);
+    s.put(n,"em",e.mean,C({nf:"0.00"}),`AVERAGEIFS(${s.own(X)},${mine})`);
+    s.put(n,"es",e.std,C({nf:"0.00"}),`SQRT(SUMPRODUCT((${s.own("kind")}=${a("kind")})*(${s.own("eNo")}=${a("eNo")})*(${s.own(X)}-${a("em")})^2)/${a("n")})`);
+    s.put(n,"om",K.ov.mean,C({nf:"0.00"}),`AVERAGEIFS(${s.own(X)},${same})`);
+    s.put(n,"os",K.ov.std,C({nf:"0.00"}),`SQRT(SUMPRODUCT((${s.own("kind")}=${a("kind")})*(${s.own(X)}-${a("om")})^2)/COUNTIFS(${same}))`);
+    const y = `${a("om")}+(${a(X)}-${a("em")})*${a("os")}/${a("es")}`;
+    s.put(n,"adj",r.adjusted,C({b:1,bg:BG.key,nf:"0.0"}),`IF(${a("es")}<${BIAS_ZERO_STD.toFixed(6)},${a("raw")},ROUND(${K.mixed?`(${y})*${a("max")}/100`:y},1))`);
+    s.put(n,"d",r.adjusted-r.raw,C({nf:DIFF}),`${a("adj")}-${a("raw")}`);
+  });
+  if (!all.length) s.put(R0,"no","완료된 평가가 없습니다.",T({c:SUB}));
+
+  // ── 평가자별 편향도 ──
+  const cnt = ev => all.filter(a=>a.r.ev===ev).length;
+  const evNos = [...new Set(all.map(a=>a.r.ev))].sort((a,b)=>cnt(b)-cnt(a));
+  const e = table("평가자별 편향도","평가자마다 편향도가 다릅니다 — 각 평가자는 자기 평균·표준편차로 조정됩니다",
+    "평균이 전체보다 높으면 후하게, 낮으면 엄격하게 준 것   ·   표준편차가 전체보다 작으면 점수 폭을 좁게, 크면 넓게 준 것",[
+    {k:"eNo",t:"평가자\n사번",w:9,g:"평가자"},{k:"ev",t:"평가자",w:10,g:"평가자"},{k:"tt",t:"직위",w:10,g:"평가자"},
+    ...kinds.flatMap(K=>[["n","평가\n건수",8],["m","평균",9],["s","표준편차",9],["df","전체 평균과\n차이",11],["ad","조정폭\n평균",9],["t","경향",20]]
+      .map(([k,t,w])=>({k:K.kind+k,t,w,g:`${K.label}평가 (${K.mixed?"100점 기준":`${K.fullScore??"-"}점 만점`})`,bg:K.kind}))),
+  ],evNos.length+1,3);
+  ["eNo","ev","tt"].forEach(k=>e.put(R0,k,k==="ev"?"전체":"-",C({b:1,bg:BG.key})));
+  evNos.forEach((ev,i)=>{ e.put(R0+1+i,"eNo",ev,C({c:SUB})); e.put(R0+1+i,"ev",getPerson(ev).name,C({b:1})); e.put(R0+1+i,"tt",getPerson(ev).title,C()); });
+  kinds.forEach(K=>{
+    const key = (k,r)=>e.at(K.kind+k,r), q = `"${K.label}"`, [n0,m0,s0] = ["n","m","s"].map(k=>e.abs(K.kind+k,R0)), top = (k,v,st,f)=>e.put(R0,K.kind+k,v,C({b:1,bg:BG.key,...st}),f);
+    top("n",K.ov.n,{nf:"0"},`COUNTIFS(${s.rng("kind")},${q})`);
+    top("m",nz(K.ov.mean),{nf:"0.00"},`IF(${n0}=0,"-",AVERAGEIFS(${s.rng(X)},${s.rng("kind")},${q}))`);
+    top("s",nz(K.ov.std),{nf:"0.00"},`IF(${n0}=0,"-",SQRT(SUMPRODUCT((${s.rng("kind")}=${q})*(${s.rng(X)}-${m0})^2)/${n0}))`);
+    ["df","ad","t"].forEach(k=>top(k,"-",{}));
+    evNos.forEach((ev,i)=>{
+      const r = R0+1+i, x = K.evs[ev], mine = K.ratings.filter(v=>v.ev===ev), put = (k,v,st,f)=>e.put(r,K.kind+k,v,C(st),f);
+      const [n,mm,sd,df] = ["n","m","s","df"].map(k=>key(k,r)), crit = `${s.rng("kind")},${q},${s.rng("eNo")},${e.at("eNo",r)}`;
+      const diff = x ? x.mean-K.ov.mean : null;
+      const trend = !x ? "평가 없음" : x.std<BIAS_ZERO_STD ? "조정 안 함 (표준편차 0)"
+        : (diff>=0.25*K.ov.std?"후함":diff<=-0.25*K.ov.std?"엄격함":"보통")+(x.std<0.7*K.ov.std?" · 폭 좁음":x.std>1.3*K.ov.std?" · 폭 넓음":"");
+      put("n",x?x.n:0,{nf:"0"},`COUNTIFS(${crit})`);
+      put("m",x?x.mean:"-",{nf:"0.00"},`IF(${n}=0,"-",AVERAGEIFS(${s.rng(X)},${crit}))`);
+      put("s",x?x.std:"-",{nf:"0.00"},`IF(${n}=0,"-",SQRT(SUMPRODUCT((${s.rng("kind")}=${q})*(${s.rng("eNo")}=${e.at("eNo",r)})*(${s.rng(X)}-${mm})^2)/${n}))`);
+      put("df",x?diff:"-",{nf:DIFF2},`IF(${n}=0,"-",${mm}-${m0})`);
+      put("ad",x?avgOf(mine.map(v=>v.adjusted-v.raw)):"-",{b:1,nf:DIFF},`IF(${n}=0,"-",AVERAGEIFS(${s.rng("d")},${crit}))`);
+      put("t",trend,{},`IF(${n}=0,"평가 없음",IF(${sd}<${BIAS_ZERO_STD.toFixed(6)},"조정 안 함 (표준편차 0)",IF(${df}>=0.25*${s0},"후함",IF(${df}<=-0.25*${s0},"엄격함","보통"))&IF(${sd}<0.7*${s0}," · 폭 좁음",IF(${sd}>1.3*${s0}," · 폭 넓음",""))))`);
+    });
+  });
+  ["조정폭 평균: 그 평가자가 준 점수가 조정 후 평균 몇 점 바뀌었는지. 후하게 준 평가자는 −, 엄격하게 준 평가자는 + 가 됩니다.",
+   "경향: 평균 차이가 전체 표준편차의 ±25% 이상이면 후함/엄격함, 표준편차가 전체의 70% 미만이면 폭 좁음·130% 초과면 폭 넓음 (보기 쉽게 붙인 표시이며 계산에는 쓰지 않음).",
+   "평가 건수가 2~3건인 평가자는 작은 점수 차이도 조정 후 크게 벌어질 수 있으니 함께 확인하세요."].forEach((t,i)=>e.sh.set(R0+evNos.length+2+i,1,"※ "+t,T({c:SUB})));
+
+  // ── 업적 종합 · 역량 종합: 차수 점수 × 가중치 → 환산점수 ──
+  const sums = {};
+  kinds.forEach(K=>{
+    const self = K.people.some(p=>p.stages[0].w>0), list = [...K.people].sort(byRank), G = "차수별 점수 (같은 차수에 평가자가 여럿이면 평균)";
+    const z = table(`${K.label} 종합`,`${K.label}평가: 차수별 점수 × 가중치 → 조정점수 합계 → 100점 환산`,
+      `원점수·조정점수 합계 = 차수별 점수 × 차수 가중치의 합 (소수 첫째 자리 반올림)   ·   ${K.label} 환산점수 = 조정점수 합계 ÷ 만점 × 100   ·   평가가 끝나지 않은 차수는 0점으로 들어갑니다`,[
+      {k:"rk",t:"순위",w:6,g:"피평가자"},{k:"no",t:"사번",w:8,g:"피평가자"},{k:"nm",t:"피평가자",w:10,g:"피평가자"},{k:"tt",t:"직위",w:9,g:"피평가자"},{k:"dp",t:"소속",w:15,g:"피평가자"},
+      self&&{k:"sf",t:`${K.self}\n(조정 안 함)`,w:10,g:G,bg:K.kind},
+      ...K.stageNames.flatMap((st,i)=>[{k:"r"+i,t:`${st}\n원점수`,w:9,g:G,bg:K.kind},{k:"a"+i,t:`${st}\n조정점수`,w:9,g:G,bg:K.kind}]),
+      self&&{k:"wf",t:K.self,w:8,g:"차수 가중치 (%)"},...K.stageNames.map((st,i)=>({k:"w"+i,t:st,w:8,g:"차수 가중치 (%)"})),{k:"ws",t:"합계",w:7,g:"차수 가중치 (%)"},
+      {k:"rt",t:"원점수\n합계",w:9,g:"원점수 → 조정점수 → 환산점수",bg:"key"},{k:"d",t:"조정폭",w:8,g:"원점수 → 조정점수 → 환산점수",bg:"key"},{k:"at",t:"조정점수\n합계",w:9,g:"원점수 → 조정점수 → 환산점수",bg:"key"},
+      {k:"mx",t:"만점",w:7,g:"원점수 → 조정점수 → 환산점수",bg:"key"},{k:"pc",t:`${K.label}\n환산점수\n(100점)`,w:10,g:"원점수 → 조정점수 → 환산점수",bg:"key"},
+      {k:"rp",t:"조정 전\n100점 환산",w:10,g:"참고",bg:"ref"},{k:"ms",t:"끝나지 않은 차수",w:22,g:"참고",bg:"ref"},
+    ].filter(Boolean),list.length,3,50);
+    const rows = {};
+    list.forEach((p,i)=>{
+      const n = R0+i, a = k=>z.at(k,n), [sf,...sts] = p.stages;
+      rows[p.empNo] = n;
+      [["no",p.empNo,{c:SUB}],["nm",p.name,{b:1}],["tt",p.title,{}],["dp",p.dept,{c:SUB}]].forEach(([k,v,st])=>z.put(n,k,v,C(st)));
+      if (self) { z.put(n,"sf",nz(sf.rawAvg),C({c:IN,nf:"0.0"})); z.put(n,"wf",sf.w,C({c:IN,nf:"0"})); }
+      sts.forEach((x,j)=>{
+        const crit = `${s.rng("kind")},"${K.label}",${s.rng("tNo")},${a("no")},${s.rng("stage")},"${x.stage}"`;
+        z.put(n,"r"+j,nz(x.rawAvg),C({c:LINK,nf:"0.0"}),`IFERROR(AVERAGEIFS(${s.rng("raw")},${crit}),"-")`);
+        z.put(n,"a"+j,nz(x.adjAvg),C({c:LINK,b:1,nf:"0.0"}),`IFERROR(AVERAGEIFS(${s.rng("adj")},${crit}),"-")`);
+        z.put(n,"w"+j,x.w,C({c:IN,nf:"0"}));
+      });
+      const parts = c => [...(self?[["sf","wf"]]:[]),...sts.map((_,j)=>[c+j,"w"+j])];
+      const sum = c => { const q=parts(c); return `IF(${q.map(([v,w])=>`ISNUMBER(${a(v)})*${a(w)}`).join("+")}=0,"-",ROUND(${q.map(([v,w])=>`N(${a(v)})*${a(w)}/100`).join("+")},1))`; };
+      z.put(n,"ws",p.wtSum,C({nf:"0"}),`SUM(${[...(self?["wf"]:[]),...sts.map((_,j)=>"w"+j)].map(a).join(",")})`);
+      z.put(n,"rt",nz(p.rawTotal),C({nf:"0.0"}),sum("r"));
+      z.put(n,"at",nz(p.adjTotal),C({b:1,nf:"0.0"}),sum("a"));
+      z.put(n,"d",p.adjTotal===null?"-":p.adjTotal-p.rawTotal,C({nf:DIFF}),`IF(ISNUMBER(${a("at")}),${a("at")}-${a("rt")},"-")`);
+      z.put(n,"mx",p.max,C({c:IN,nf:"0"}));
+      z.put(n,"pc",nz(p.adjPct),C({b:1,bg:BG.key,nf:"0.0"}),`IF(ISNUMBER(${a("at")}),${a("at")}/${a("mx")}*100,"-")`);
+      z.put(n,"rp",nz(p.rawPct),C({nf:"0.0"}),`IF(ISNUMBER(${a("rt")}),${a("rt")}/${a("mx")}*100,"-")`);
+      z.put(n,"rk",nz(p.rank),C({b:1,nf:"0"}),`IF(ISNUMBER(${a("pc")}),RANK(${a("pc")},${z.own("pc")},0),"-")`);
+      z.put(n,"ms",p.open.join(", "),C({c:"C00000",wrap:1}));
+    });
+    sums[K.kind] = {z,rows};
+  });
+
+  // ── 최종 점수 ──
+  let f = null; const frow = {};
+  if (m.persons) {
+    const list = [...m.persons].sort(byRank), A = sums.ach, P = sums.comp, GA = "업적평가", GC = "역량평가", GF = "최종점수 = 기본점수 + 성장 + 공헌", GR = "참고: 편향도 조정을 안 했다면";
+    f = table("최종 점수","최종 점수: 업적·역량 환산점수 × 반영비율 + 성장 + 공헌",
+      "기본점수 = 업적 환산점수 × 업적 비율 + 역량 환산점수 × 역량 비율 (소수 첫째 자리 반올림, 업적·역량 중 하나만 있으면 그 점수)   ·   최종점수 = 기본점수 + 성장(최대 5) + 공헌(최대 5)",[
+      {k:"rk",t:"순위",w:6,g:"피평가자"},{k:"no",t:"사번",w:8,g:"피평가자"},{k:"nm",t:"피평가자",w:10,g:"피평가자"},{k:"tt",t:"직위",w:9,g:"피평가자"},{k:"dp",t:"소속",w:15,g:"피평가자"},
+      {k:"ar",t:"원점수",w:8,g:GA,bg:"ach"},{k:"aa",t:"조정점수",w:9,g:GA,bg:"ach"},{k:"ap",t:"환산점수\n(100점)",w:9,g:GA,bg:"ach"},
+      {k:"cr",t:"원점수",w:8,g:GC,bg:"comp"},{k:"ca",t:"조정점수",w:9,g:GC,bg:"comp"},{k:"cp",t:"환산점수\n(100점)",w:9,g:GC,bg:"comp"},
+      {k:"wa",t:"업적\n비율(%)",w:8,g:"반영비율"},{k:"wc",t:"역량\n비율(%)",w:8,g:"반영비율"},
+      {k:"bs",t:"기본점수",w:9,g:GF,bg:"key"},{k:"gr",t:"성장",w:6,g:GF,bg:"key"},{k:"ct",t:"공헌",w:6,g:GF,bg:"key"},{k:"fn",t:"최종점수",w:10,g:GF,bg:"key"},
+      {k:"r1",t:"업적\n100점 환산",w:10,g:GR,bg:"ref"},{k:"r2",t:"역량\n100점 환산",w:10,g:GR,bg:"ref"},{k:"fr",t:"조정 전\n최종점수",w:9,g:GR,bg:"ref"},{k:"df",t:"조정으로\n바뀐 점수",w:9,g:GR,bg:"ref"},{k:"rr",t:"조정 전\n순위",w:8,g:GR,bg:"ref"},
+    ],list.length,3,50);
+    const look = (S,k,n) => `INDEX(${S.z.rng(k)},MATCH(${f.at("no",n)},${S.z.rng("no")},0))`;
+    const mix = (x,y,a) => `IF(AND(ISNUMBER(${a(x)}),ISNUMBER(${a(y)})),ROUND(${a(x)}*${a("wa")}/100+${a(y)}*${a("wc")}/100,1),IF(ISNUMBER(${a(x)}),ROUND(${a(x)},1),IF(ISNUMBER(${a(y)}),ROUND(${a(y)},1),"-")))`;
+    list.forEach((p,i)=>{
+      const n = R0+i, a = k=>f.at(k,n), link = (k,S,c,v,st)=>f.put(n,k,nz(v),C({c:LINK,nf:"0.0",...st}),look(S,c,n));
+      frow[p.empNo] = n;
+      [["no",p.empNo,{c:SUB}],["nm",p.name,{b:1}],["tt",p.title,{}],["dp",p.dept,{c:SUB}]].forEach(([k,v,st])=>f.put(n,k,v,C(st)));
+      link("ar",A,"rt",p.ach.rawTotal); link("aa",A,"at",p.ach.adjTotal); link("ap",A,"pc",p.ach.adjPct,{b:1});
+      link("cr",P,"rt",p.comp.rawTotal); link("ca",P,"at",p.comp.adjTotal); link("cp",P,"pc",p.comp.adjPct,{b:1});
+      f.put(n,"wa",p.fw.ach,C({c:IN,nf:"0"})); f.put(n,"wc",p.fw.comp,C({c:IN,nf:"0"}));
+      f.put(n,"bs",nz(p.base),C({nf:"0.0"}),mix("ap","cp",a));
+      f.put(n,"gr",p.growth||0,C({c:IN})); f.put(n,"ct",p.contrib||0,C({c:IN}));
+      f.put(n,"fn",nz(p.final),C({b:1,sz:11,bg:BG.key,nf:"0.0"}),`IF(ISNUMBER(${a("bs")}),ROUND(${a("bs")}+${a("gr")}+${a("ct")},1),"-")`);
+      f.put(n,"rk",nz(p.rank),C({b:1,nf:"0"}),`IF(ISNUMBER(${a("fn")}),RANK(${a("fn")},${f.own("fn")},0),"-")`);
+      link("r1",A,"rp",p.ach.rawPct); link("r2",P,"rp",p.comp.rawPct);
+      const raw = mix("r1","r2",a);
+      f.put(n,"fr",nz(p.finalRaw),C({nf:"0.0"}),`IF(ISNUMBER(${a("bs")}),ROUND(${raw}+${a("gr")}+${a("ct")},1),"-")`);
+      f.put(n,"df",p.final===null?"-":p.final-p.finalRaw,C({b:1,nf:DIFF}),`IF(ISNUMBER(${a("fn")}),${a("fn")}-${a("fr")},"-")`);
+      f.put(n,"rr",nz(p.rankRaw),C({nf:"0"}),`IF(ISNUMBER(${a("fr")}),RANK(${a("fr")},${f.own("fr")},0),"-")`);
+    });
+  }
+
+  // ── 읽는 법 ──
+  let g = 1;
+  const line = (cells,h) => { cells.forEach(([c,v,st,fx])=>guide.set(g,c,v,st,fx)); if(h) guide.heights[g]=h; g++; };
+  const head = t => { g++; line([[2,t,T({b:1,sz:12,c:BG.hdr})]],22); };
+  const wide = t => { guide.merges.push(`B${g}:E${g}`); line([[2,t,T({wrap:1})]],t.length>72?33:18); };
+  guide.widths = [2,24,14,78,30];
+  line([[2,info.title,T({b:1,sz:16,c:BG.hdr})]],28);
+  line([[2,[info.season,info.at+" 내려받음",kinds.map(K=>`${K.label} 평가 ${K.ov.n}건`).join(" · ")+" 완료 기준"].filter(Boolean).join("   |   "),T({c:SUB})]]);
+  head("1. 원점수에서 환산점수까지 — 계산 순서");
+  const H = C({b:1,c:"FFFFFF",bg:BG.hdr}), B = C({b:1,bg:BG.grp}), W = C({h:"left",wrap:1});
+  const step = (a,b,c,bg) => { guide.merges.push(`C${g}:D${g}`); line([[2,a,C({b:1,bg:bg||BG.grp})],[3,b,W],[4,null,W],[5,c,C({c:SUB,wrap:1})]],20); };
+  guide.merges.push(`C${g}:D${g}`); line([[2,"단계",H],[3,"계산 방법",H],[4,null,H],[5,"보는 곳",H]],20);
+  const sumNames = kinds.map(K=>`${K.label} 종합`).join(" · ");
+  step("① 원점수","평가자 1명이 피평가자에게 준 총점"+(kinds.length>1?" (업적: KPI 항목 점수의 합, 역량: 문항 점수의 합)":kinds[0].kind==="ach"?" (KPI 항목 점수의 합)":" (문항 점수의 합)"),"평가점수 시트");
+  step("② 조정점수","전체 평균 + (원점수 − 평가자 평균) × 전체 표준편차 ÷ 평가자 표준편차","평가점수 시트",BG.key);
+  step("③ 차수 점수","같은 차수에 평가자가 여럿이면 조정점수의 평균",sumNames+" 시트");
+  step("④ 조정점수 합계","차수 점수 × 차수 가중치를 모두 더함 (소수 첫째 자리 반올림)",sumNames+" 시트");
+  step("⑤ 환산점수","조정점수 합계 ÷ 만점 × 100   (100점 만점으로 바꾼 점수)",sumNames+" 시트",BG.key);
+  if (f) {
+    step("⑥ 기본점수","업적 환산점수 × 업적 비율 + 역량 환산점수 × 역량 비율","최종 점수 시트");
+    step("⑦ 최종점수","기본점수 + 성장(최대 5점) + 공헌(최대 5점)","최종 점수 시트",BG.key);
+  }
+  // 예시: 평가가 다 끝난 사람 중 → 평가를 가장 많이 한 평가자 → 조정폭이 큰 평가 1건을 끝까지 따라간다
+  const ready = ({K,r}) => { const b=m.byEmp?.[r.target], done=q=>q.adjPct!==null&&!q.open.length; return b ? (done(b.ach)&&done(b.comp)?1:0) : done(K.byEmp[r.target])?1:0; };
+  const pick = all.filter(({r})=>!r.kept).map(a=>({...a,key:[ready(a),a.K.evs[a.r.ev].n,Math.abs(a.r.adjusted-a.r.raw)/a.r.max]}))
+    .sort((a,b)=>b.key[0]-a.key[0]||b.key[1]-a.key[1]||b.key[2]-a.key[2])[0];
+  if (pick) {
+    const {K,r} = pick, ev = getPerson(r.ev).name, tg = getPerson(r.target).name, sr = rowOf[K.kind+"|"+r.target+"|"+r.stage+"|"+r.ev], {z,rows} = sums[K.kind], p = K.byEmp[r.target], pr = rows[r.target];
+    head(`2. 예시로 따라가기 — ${tg} 님의 ${K.label}평가 중 ${ev} 님의 ${r.stage}`);
+    guide.merges.push(`D${g}:E${g}`); line([[2,"항목",H],[3,"값",H],[4,"설명",H],[5,null,H]],20);
+    const at = {}, item = (k,name,v,nf,fx,desc,dfx,key) => { at[k]=`C${g}`; guide.merges.push(`D${g}:E${g}`); line([[2,name,key?C({b:1,bg:BG.key}):B],[3,v,C({b:key?1:undefined,bg:key?BG.key:undefined,nf,c:/^'/.test(fx)?LINK:undefined}),fx],[4,desc,W,dfx],[5,null,W]],20); };
+    const x = K.evs[r.ev];
+    item("raw",K.mixed?"① 원점수 (100점 기준)":"① 원점수",r.x,K.mixed?"0.00":undefined,s.ref(X,sr),`${ev} 님이 ${tg} 님에게 준 점수`+(K.mixed?` (${r.raw}점 ÷ ${r.max}점 × 100)`:` (${r.max}점 만점)`));
+    item("em","평가자 평균",x.mean,"0.00",s.ref("em",sr),`${ev} 님이 매긴 ${K.label} 점수 ${x.n}건의 평균`);
+    item("es","평가자 표준편차",x.std,"0.00",s.ref("es",sr),`${ev} 님이 매긴 ${K.label} 점수 ${x.n}건의 표준편차 (점수 폭)`);
+    item("om","전체 평균",K.ov.mean,"0.00",s.ref("om",sr),`모든 평가자가 매긴 ${K.label} 점수 ${K.ov.n}건의 평균`);
+    item("os","전체 표준편차",K.ov.std,"0.00",s.ref("os",sr),`모든 평가자가 매긴 ${K.label} 점수 ${K.ov.n}건의 표준편차`);
+    const calc = `${at.om}+(${at.raw}-${at.em})*${at.os}/${at.es}`, tf = (c,d)=>`TEXT(${c},"${d}")`;
+    const tail = K.mixed ? `) × ${r.max} ÷ 100` : "";
+    item("adj","② 조정점수",r.adjusted,"0.0",`ROUND(${K.mixed?`(${calc})*${r.max}/100`:calc},1)`,
+      `= ${K.mixed?"(":""}${txt(K.ov.mean,2)} + (${K.mixed?txt(r.x,2):r.raw} − ${txt(x.mean,2)}) × ${txt(K.ov.std,2)} ÷ ${txt(x.std,2)}${tail}`,
+      `"= ${K.mixed?"(":""}"&${tf(at.om,"0.00")}&" + ("&${K.mixed?tf(at.raw,"0.00"):at.raw}&" − "&${tf(at.em,"0.00")}&") × "&${tf(at.os,"0.00")}&" ÷ "&${tf(at.es,"0.00")}&"${tail}"`,1);
+    const used = p.stages.map((q,j)=>({q,v:j?"a"+(j-1):"sf",w:j?"w"+(j-1):"wf"})).filter(o=>o.q.w>0);
+    item("at","④ 조정점수 합계",p.adjTotal,"0.0",z.ref("at",pr),
+      "= "+used.map(o=>`${o.q.stage} ${o.q.adjAvg===null?"-":txt(o.q.adjAvg,1)} × ${o.q.w}%`).join(" + "),
+      `"= "&`+used.map(o=>`"${o.q.stage} "&${tf(z.ref(o.v,pr),"0.0")}&" × "&${z.ref(o.w,pr)}&"%"`).join(`&" + "&`));
+    item("mx","만점",p.max,"0",z.ref("mx",pr),`${K.label}평가 만점`);
+    item("pc","⑤ 환산점수",p.adjPct,"0.0",`${at.at}/${at.mx}*100`,`= ${txt(p.adjTotal,1)} ÷ ${p.max} × 100`,`"= "&${tf(at.at,"0.0")}&" ÷ "&${at.mx}&" × 100"`,1);
+    if (f) {
+      const q = m.byEmp[r.target], fr = frow[r.target], c = k=>f.ref(k,fr), both = q.ach.adjPct!=null&&q.comp.adjPct!=null, v1 = v=>v==null?"-":txt(v,1);
+      item("bs","⑥ 기본점수",q.base,"0.0",c("bs"),both?`= 업적 ${v1(q.ach.adjPct)} × ${q.fw.ach}% + 역량 ${v1(q.comp.adjPct)} × ${q.fw.comp}%`:"업적·역량 중 평가가 있는 쪽의 환산점수",
+        both?`"= 업적 "&${tf(c("ap"),"0.0")}&" × "&${c("wa")}&"% + 역량 "&${tf(c("cp"),"0.0")}&" × "&${c("wc")}&"%"`:undefined);
+      item("fn","⑦ 최종점수",q.final,"0.0",`ROUND(${at.bs}+${c("gr")}+${c("ct")},1)`,`= ${v1(q.base)} + 성장 ${q.growth||0} + 공헌 ${q.contrib||0}`,`"= "&${tf(at.bs,"0.0")}&" + 성장 "&${c("gr")}&" + 공헌 "&${c("ct")}`,1);
+    }
+  }
+  head(`${pick?3:2}. 알아둘 점`);
+  ["평가자 평균·표준편차는 그 평가자가 매긴 점수 전부(동료·1차·2차·3차 구분 없이)로, 전체 평균·표준편차는 같은 평가구분의 모든 점수로 계산합니다. 업적과 역량은 섞지 않고, 자기평가는 넣지 않습니다.",
+   "평가자 표준편차가 0이면(1건만 평가했거나 모두 같은 점수를 준 경우) 조정하지 않고 원점수를 그대로 씁니다.",
+   "평가가 더 완료되면 평균·표준편차가 바뀌어 이미 나온 조정점수도 조금씩 달라집니다. 최종 확정은 모든 평가가 끝난 뒤에 하세요.",
+   "평가 건수가 2~3건뿐인 평가자는 작은 점수 차이도 조정 후 크게 벌어질 수 있습니다. '평가자별 편향도' 시트에서 건수를 확인하세요.",
+   "계산은 화면에 보이는 반올림 값이 아니라 셀에 들어 있는 값으로 합니다. 손으로 더하면 0.1점쯤 다를 수 있습니다.",
+   "글자색: 파랑 = 프로그램에서 가져온 값, 검정 = 수식, 초록 = 다른 시트에서 가져온 값. 파란 숫자(가중치·점수 등)를 바꾸면 이 파일 안에서만 다시 계산되고 프로그램 점수는 바뀌지 않습니다."]
+    .forEach(t=>wide("· "+t));
+  return bk.build();
+}
+// ══ 점수 산출 코드 끝 ══════════════════════════════════════════════════════════
+
 const ACH_STAGE_CLR={"자기진단":"#8b5cf6","1차평가":"#10b981","2차평가":"#f59e0b","3차평가":"#ef4444"};
 const ACH_STAGE_BADGE={"자기진단":"bg-violet-900/40 text-violet-400 border-violet-200","1차평가":"bg-emerald-900/40 text-emerald-400 border-emerald-200","2차평가":"bg-amber-50 text-amber-700 border-amber-200","3차평가":"bg-rose-50 text-rose-700 border-rose-200"};
 
@@ -1951,11 +2272,135 @@ function RadarChart({data,labels,maxVal,size=220}) {
   );
 }
 
+// ── 점수 산출 내역 표시 (역량·업적·최종 결과 화면 공통) ─────────────────────────────
+const fmt1 = x => x==null ? "—" : round1(x).toFixed(1);
+const fmt2 = x => x==null ? "—" : x.toFixed(2);
+const SCORE_THEME = {
+  ach:  {tx:"text-emerald-400",bd:"border-emerald-700/40",bar:"bg-emerald-500"},
+  comp: {tx:"text-violet-400",bd:"border-violet-700/40",bar:"bg-violet-500"},
+};
+function Delta({v}) {   // 조정폭 (조정 후 − 조정 전)
+  const r = round1(v);
+  if (r==null) return null;
+  return <span className={r>0?"text-sky-400":r<0?"text-rose-400":"text-slate-500"}>{r>0?"+":""}{r.toFixed(1)}</span>;
+}
+function RankBadge({rank}) {
+  return <span className={"inline-flex items-center justify-center w-8 h-8 rounded-full font-black text-sm "+(rank===1?"bg-amber-400 text-amber-900":rank===2?"bg-slate-400 text-slate-900":rank===3?"bg-amber-700 text-amber-100":"bg-slate-700 text-slate-300")}>{rank||"-"}</span>;
+}
+// 원점수 → 조정점수 → 환산점수 한 줄
+function ScoreFlow({kind,p}) {
+  const box = "rounded-xl bg-slate-900/60 px-3 py-1.5 text-center", cap = "text-[10px] text-slate-400 whitespace-nowrap", unit = "text-[10px] font-normal text-slate-500";
+  if (p.adjTotal===null) return <span className="text-xs text-slate-500">완료된 평가가 없습니다.</span>;
+  return (
+    <div className="flex items-center gap-1.5 flex-wrap">
+      <div className={box}><div className={cap}>원점수</div><div className="text-base font-bold text-slate-300">{fmt1(p.rawTotal)}<span className={unit}>/{p.max}</span></div></div>
+      <span className="text-slate-500">→</span>
+      <div className={box}><div className={cap}>조정점수</div><div className="text-base font-bold text-slate-100">{fmt1(p.adjTotal)}<span className={unit}>/{p.max}</span> <span className="text-xs font-semibold"><Delta v={p.adjTotal-p.rawTotal}/></span></div></div>
+      <span className="text-slate-500">→</span>
+      <div className={`${box} border ${SCORE_THEME[kind].bd}`}><div className={cap}>환산점수</div><div className={`text-xl leading-6 font-black ${SCORE_THEME[kind].tx}`}>{fmt1(p.adjPct)}<span className={unit}>/100</span></div></div>
+    </div>
+  );
+}
+// 목록 표의 칸 3개: 원점수 | 조정점수(조정폭) | 환산점수
+function ScoreTds({kind,p}) {
+  const td = "px-3 py-3 text-right whitespace-nowrap", sub = "text-[10px] font-normal text-slate-500";
+  if (p.adjTotal===null) return <td colSpan={3} className="px-3 py-3 text-center text-xs text-slate-500">완료된 평가 없음</td>;
+  const trouble = p.stages.some(s=>s.w>0&&(s.lost.length>0||s.noEv&&!s.evs.length));   // 기다려도 해결되지 않는 문제(평가자 없음·점수 누락)
+  return (
+    <React.Fragment>
+      <td className={`${td} text-slate-300`}>{fmt1(p.rawTotal)}<div className={sub}>/ {p.max}</div></td>
+      <td className={`${td} text-slate-100`}>{fmt1(p.adjTotal)}<div className="text-[10px]"><Delta v={p.adjTotal-p.rawTotal}/></div></td>
+      <td className={`${td} font-bold ${SCORE_THEME[kind].tx}`}>{fmt1(p.adjPct)}<div className={sub}>{p.open.length?<span className="text-amber-500" title={"끝나지 않은 차수: "+p.open.join(", ")}>{trouble?"확인 필요":"진행 중"}</span>:"/ 100"}</div></td>
+    </React.Fragment>
+  );
+}
+// 한 사람의 업적/역량 산출 과정: 평가자별 원점수 → 조정점수 → 차수 평균 × 가중치 → 합계 → 환산점수
+function ScoreBreakdown({K,p}) {   // K: buildKindScores 결과, p: K.byEmp[사번]
+  const rows = p.stages.filter(s=>s.w>0||s.evs.length), td = "px-3 py-2", num = "px-3 py-2 text-right whitespace-nowrap";
+  const names = list => list.map(e=>getPerson(e).name).join(", ");
+  const stageCell = (s,span) => (
+    <td rowSpan={span} className={`${td} align-top whitespace-nowrap`}>
+      <div className="font-semibold text-slate-200">{s.stage}</div>
+      <div className="text-[10px] text-slate-400">{s.w>0?`가중치 ${s.w}%`:"점수 미반영 (참고용)"}{s.w>0&&s.evs.length>0&&!s.closed&&<span className="text-amber-500"> · 진행 중</span>}</div>
+      {s.evs.length>0&&s.lost.length>0&&<div className="text-[10px] text-rose-400" title="제출했지만 점수가 빠진 항목이 있어 집계하지 않습니다.">집계 제외: {names(s.lost)}</div>}
+    </td>
+  );
+  const none = p.adjTotal===null, zero = none?"":" (0점으로 계산)";
+  const emptyWhy = s => s.lost.length ? `${names(s.lost)} 님이 제출했지만 점수가 빠진 항목이 있어 집계하지 않습니다${zero}. 제출한 뒤에 평가항목이나 KPI가 바뀌었는지 확인하세요.`
+    : s.noEv ? `지정된 평가자가 없습니다${zero}. '평가자 매칭'에서 이 차수의 가중치를 0%로 바꾸고 다른 차수에 나눠 주세요.`
+    : `아직 완료된 평가가 없습니다${zero}.`;
+  return (
+    <div className={`rounded-2xl border bg-slate-800 overflow-hidden shadow-xl ${SCORE_THEME[K.kind].bd}`}>
+      <div className="px-5 py-3 border-b border-slate-700/50 flex items-center justify-between gap-3 flex-wrap">
+        <h3 className="text-sm font-bold text-slate-200">{K.label}평가 점수 산출 과정</h3>
+        <ScoreFlow kind={K.kind} p={p}/>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-xs">
+          <thead className="bg-slate-900/50 text-slate-400">
+            <tr>{["차수","평가자","원점수","평가자 평균 · 표준편차","조정점수","차수 평균 (원 → 조정)","조정 평균 × 가중치"].map((h,i)=><th key={h} className={`px-3 py-2 font-semibold whitespace-nowrap ${i<2?"text-left":"text-right"}`}>{h}{i===3&&K.mixed&&<span className="font-normal"> (100점 기준)</span>}</th>)}</tr>
+          </thead>
+          <tbody className="divide-y divide-slate-700/30">
+            {rows.map(s=>s.evs.length===0?(
+              <tr key={s.stage}>
+                {stageCell(s,1)}
+                <td colSpan={5} className={`${td} text-amber-500`}>{emptyWhy(s)}</td>
+                <td className={`${num} text-slate-400`}>{none?"—":"0.00"}</td>
+              </tr>
+            ):s.evs.map((e,i)=>{
+              const st = e.r&&K.evs[e.ev], who = getPerson(e.ev);
+              return (
+                <tr key={s.stage+e.ev} className={s.w>0?"":"opacity-60"}>
+                  {i===0&&stageCell(s,s.evs.length)}
+                  <td className={`${td} whitespace-nowrap text-slate-200`}>{who.name} <span className="text-[10px] text-slate-400">{s.isSelf?"본인":who.title}</span></td>
+                  <td className={`${num} font-bold text-slate-200`}>{+e.raw.toFixed(2)}</td>
+                  <td className={`${num} text-slate-400`}>{st
+                    ?<React.Fragment>{fmt2(st.mean)} · {fmt2(st.std)} <span className={st.n<=3?"text-amber-400":"text-slate-500"} title={st.n<=3?"평가 건수가 적으면 작은 점수 차이도 조정 후 크게 벌어질 수 있습니다.":undefined}>({st.n}건)</span></React.Fragment>
+                    :<span className="text-slate-500">자기평가는 조정하지 않음</span>}</td>
+                  <td className={num}>{e.r&&e.r.kept
+                    ?<span className="text-slate-300"><span className="text-[10px] text-slate-400">표준편차 0 · 원점수 유지</span> {fmt1(e.adjusted)}</span>
+                    :<React.Fragment>{e.r&&<span className="mr-1.5"><Delta v={e.adjusted-e.raw}/></span>}<span className="font-bold text-slate-100">{fmt1(e.adjusted)}</span></React.Fragment>}</td>
+                  {i===0&&<td rowSpan={s.evs.length} className={`${num} text-slate-400`}>{fmt1(s.rawAvg)} → <span className="font-bold text-slate-100">{fmt1(s.adjAvg)}</span></td>}
+                  {i===0&&<td rowSpan={s.evs.length} className={`${num} font-semibold text-slate-200`}>{s.w>0?fmt2(s.adjAvg*s.w/100):"—"}</td>}
+                </tr>
+              );
+            }))}
+            {!rows.length&&<tr><td colSpan={7} className="px-3 py-6 text-center text-slate-500">완료된 평가가 없습니다.</td></tr>}
+          </tbody>
+          <tfoot className="bg-slate-900/50">
+            <tr>
+              <td colSpan={2} className={`${td} font-bold text-slate-200`}>합계 <span className={`text-[10px] font-normal ${p.wtSum===100?"text-slate-400":"text-rose-400"}`}>가중치 {p.wtSum}%{p.wtSum!==100&&" — 100%로 맞춰야 합니다"}</span></td>
+              <td className={`${num} font-bold text-slate-300`} title="차수별 원점수 평균 × 가중치의 합">{fmt1(p.rawTotal)}</td>
+              <td className={`${num} text-slate-400`}>{K.ov.n>0&&<React.Fragment>전체 {fmt2(K.ov.mean)} · {fmt2(K.ov.std)} <span className="text-slate-500">({K.ov.n}건)</span></React.Fragment>}</td>
+              <td colSpan={2}></td>
+              <td className={`${num} text-sm font-black text-slate-100`}>{fmt1(p.adjTotal)}{!none&&<span className="text-[10px] font-normal text-slate-500">/{p.max}</span>}</td>
+            </tr>
+          </tfoot>
+        </table>
+      </div>
+      <div className="px-5 py-3 border-t border-slate-700/50 text-[11px] text-slate-400 leading-relaxed space-y-0.5">
+        <p>조정점수 = 전체 평균 + (원점수 − 평가자 평균) × 전체 표준편차 ÷ 평가자 표준편차 <span className="text-slate-500">· 평가자 평균·표준편차는 그 평가자가 매긴 {K.label} 점수 전부(차수 구분 없이)로 계산{K.mixed&&", 만점이 서로 달라 100점 기준으로 맞춰 비교"}</span></p>
+        {p.adjTotal!==null&&<p>환산점수 = 조정점수 합계 {fmt1(p.adjTotal)} ÷ 만점 {p.max} × 100 = <b className={SCORE_THEME[K.kind].tx}>{fmt1(p.adjPct)}</b></p>}
+      </div>
+    </div>
+  );
+}
+// 점수 산출 엑셀 내려받기 — m: {ach} · {comp} · buildScoreModel 전체
+function downloadScoreXlsx(m,{title,file,season}) {
+  const d = new Date(), z = n=>String(n).padStart(2,"0"), day = `${d.getFullYear()}-${z(d.getMonth()+1)}-${z(d.getDate())}`;
+  const parts = buildScoreWorkbook(m,{title,season,at:`${day} ${z(d.getHours())}:${z(d.getMinutes())}`});
+  const url = URL.createObjectURL(new Blob(parts,{type:"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}));
+  const a = document.createElement("a"); a.href=url; a.download=`${file}_${day.replace(/-/g,"")}.xlsx`;
+  document.body.appendChild(a); a.click(); document.body.removeChild(a);
+  setTimeout(()=>URL.revokeObjectURL(url),60000);
+}
+
 // ── 평가 결과 컴포넌트 ──────────────────────────────────────────────────────────
 function EvaluationResults({activeTargets,progressRows,assignments,leaderCompetencies,memberCompetencies,scores,selectedResultTarget,setSelectedResultTarget,weights}) {
   const [stageFilter,setStageFilter] = useState("all");
-  const biasAdj = React.useMemo(()=>computeCompetencyBiasAdj(scores,progressRows,activeTargets,leaderCompetencies,memberCompetencies),[scores,progressRows,activeTargets,leaderCompetencies,memberCompetencies]);
-  const [showRanking,setShowRanking] = useState(false);
+  const model = React.useMemo(()=>buildKindScores("comp",{activeTargets,scores,progressRows,assignments,leaderCompetencies,memberCompetencies,weights}),
+    [activeTargets,scores,progressRows,assignments,leaderCompetencies,memberCompetencies,weights]);
+  const [showRanking,setShowRanking] = useState(!selectedResultTarget);
   const ALL_STAGES_R = ["본인진단",...STAGES];
   const ALL_FILTER_OPTIONS = ["all",...ALL_STAGES_R,"종합결과"];
 
@@ -2033,7 +2478,7 @@ function EvaluationResults({activeTargets,progressRows,assignments,leaderCompete
         </div>
         <div className="flex-1 overflow-y-auto p-2">
           {activeTargets.map(t=>{
-            const active = selTarget?.empNo===t.empNo;
+            const active = !showRanking&&selTarget?.empNo===t.empNo;
             // 실제 배정된 단계만 분모로 계산
             const assignedStages = ALL_STAGES_R.filter(s=>{
               if(s==="본인진단") return true; // 본인진단은 항상 있음
@@ -2061,58 +2506,33 @@ function EvaluationResults({activeTargets,progressRows,assignments,leaderCompete
 
       {/* 우측: 상세 결과 or 순위 */}
       <div className="flex-1 overflow-y-auto bg-slate-900/40 p-5">
-        {showRanking ? (()=>{
-          const rankData = activeTargets.map(t=>{
-            const comps=getComps(t.title,leaderCompetencies,memberCompetencies);
-            const wt=getPersonWeights(weights||{},t.empNo);
-            const total=getWeightedTotal(scores,progressRows,t.empNo,comps,wt);
-            const maxTot=comps.filter(c=>c.type!=="essay").reduce((a,c)=>a+(c.questions?.length||0)*4,0)+comps.filter(c=>c.type==="essay").reduce((a,c)=>a+(c.maxScore||30),0);
-            const pct=total!==null?+(total/maxTot*100).toFixed(1):null;
-            return {t,total,maxTot,pct};
-          }).sort((a,b)=>(b.total??-1)-(a.total??-1));
-          const medals=["🥇","🥈","🥉"];
-          return (
-            <div className="max-w-4xl mx-auto">
-              <div className="rounded-2xl border border-slate-700/50 bg-slate-800 overflow-hidden shadow-xl shadow-sm">
-                <div className="px-5 py-4 bg-gradient-to-r from-slate-900 to-slate-700 flex items-center gap-3">
-                  <span className="text-white font-bold text-base">📊 종합 평가 순위</span>
-                  <span className="text-slate-400 text-xs">가중치 적용 종합점수 기준</span>
-                </div>
-                <div className="overflow-auto">
-                  <table className="w-full text-sm">
-                    <thead className="bg-slate-50 text-xs text-slate-500">
-                      <tr>
-                        {["순위","이름","부서 / 직위","종합점수"].map(h=><th key={h} className="px-4 py-3 text-left font-semibold">{h}</th>)}
+        {showRanking ? (
+          <div className="max-w-5xl mx-auto">
+            <div className="rounded-2xl border border-slate-700/50 bg-slate-800 overflow-hidden shadow-xl">
+              <div className="px-5 py-4 bg-gradient-to-r from-slate-900 to-slate-700 flex items-center gap-3 flex-wrap">
+                <span className="text-white font-bold text-base">📊 역량평가 순위</span>
+                <span className="text-slate-400 text-xs">환산점수 기준 · 완료된 평가 {model.ov.n}건으로 계산 · 이름을 클릭하면 산출 과정을 볼 수 있습니다.</span>
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-slate-900/60 text-xs text-slate-400">
+                    <tr>{["순위","이름","부서 / 직위","원점수","조정점수","환산점수"].map((h,i)=><th key={h} className={`px-3 py-3 font-semibold ${i>2?"text-right":i?"text-left":"text-center"}`}>{h}</th>)}</tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-700/30">
+                    {[...model.people].sort(byRank).map(p=>(
+                      <tr key={p.empNo} onClick={()=>{setSelectedResultTarget(p.empNo);setStageFilter("종합결과");setShowRanking(false);}} className="hover:bg-slate-700/50 cursor-pointer">
+                        <td className="px-3 py-3 text-center"><RankBadge rank={p.rank}/></td>
+                        <td className="px-3 py-3 font-semibold text-slate-200 whitespace-nowrap">{p.name}</td>
+                        <td className="px-3 py-3 text-xs text-slate-400">{p.dept} · {p.title}</td>
+                        <ScoreTds kind="comp" p={p}/>
                       </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-50">
-                      {rankData.map(({t,total,maxTot,pct},idx)=>{
-                        const isTop=idx<3;
-                        return (
-                          <tr key={t.empNo} className={isTop?"bg-amber-50/40 hover:bg-amber-50":"hover:bg-slate-700"}>
-                            <td className="px-4 py-3.5 font-bold text-lg w-16">
-                              {idx<3?medals[idx]:<span className="text-slate-500 text-sm">{idx+1}</span>}
-                            </td>
-                            <td className="px-4 py-3.5">
-                              <div className="font-semibold">{t.name}</div>
-                            </td>
-                            <td className="px-4 py-3.5 text-slate-500 text-xs">{t.dept} · {t.title}</td>
-                            <td className="px-4 py-3.5">
-                              {total!==null
-                                ?<span className="font-bold text-slate-100">{total}<span className="text-slate-400 text-xs font-normal">/{maxTot}</span></span>
-                                :<span className="text-slate-300 text-xs">미완료</span>}
-                            </td>
-
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </div>
-          );
-        })() : !selTarget ? (
+          </div>
+        ) : !selTarget ? (
           <div className="flex items-center justify-center h-full text-slate-400">피평가자를 선택하세요.</div>
         ) : (
           <div className="max-w-5xl mx-auto space-y-4">
@@ -2135,53 +2555,18 @@ function EvaluationResults({activeTargets,progressRows,assignments,leaderCompete
 
             {/* 종합결과 대시보드 */}
             {stageFilter==="종합결과"&&selTarget&&(()=>{
-              const comps2=getComps(selTarget.title,leaderCompetencies,memberCompetencies);
-              const objComps2=comps2.filter(c=>c.type!=="essay");
-              const essayComps2=comps2.filter(c=>c.type==="essay");
-              const maxTotal2=objComps2.reduce((a,c)=>a+(c.questions?.length||0)*4,0)+essayComps2.reduce((a,c)=>a+(c.maxScore||30),0);
-              const wt=getPersonWeights(weights||{},selTarget.empNo);
-              const wtSum=Object.values(wt).reduce((a,b)=>a+b,0);
-              const weightedTotalRaw=getWeightedTotal(scores,progressRows,selTarget.empNo,comps2,wt);
-
-              // 단계별 기여 (조정점수 우선, 원점수는 참고용)
-              const stageContribs=["본인진단",...STAGES].map(st=>{
-                const w=wt[st]||0;
-                const evs2=st==="본인진단"
-                  ?(getRow(progressRows,selTarget.empNo,"본인진단")?.status==="완료"?[selTarget.empNo]:[])
-                  :(getRow(progressRows,selTarget.empNo,st)?.completedBy||[]);
-                if(!evs2.length) return {st,w,groupAvg:null,groupAvgAdj:null,contrib:null};
-                const totals2=evs2.map(ev=>{let t=0,ok=true;for(const comp of comps2){if(comp.type==="essay"){const s=scores[SK(selTarget.empNo,st,ev,comp.title,"essay")];if(s==null){ok=false;break;}t+=s;}else{const vs=(comp.questions||[]).map((_,qi)=>scores[SK(selTarget.empNo,st,ev,comp.title,qi)]).filter(v=>v!=null);if(vs.length!==(comp.questions||[]).length){ok=false;break;}t+=vs.reduce((a,b)=>a+b,0);}}return ok?t:null;}).filter(v=>v!==null);
-                if(!totals2.length) return {st,w,groupAvg:null,groupAvgAdj:null,contrib:null};
-                const ga=+(totals2.reduce((a,b)=>a+b,0)/totals2.length).toFixed(1);
-                const totalsAdj=evs2.map(ev=>{
-                  const adjData=biasAdj[selTarget.empNo]?.[st]?.[ev];
-                  if(adjData) return adjData.adjusted;
-                  let t=0,ok=true;for(const comp of comps2){if(comp.type==="essay"){const s=scores[SK(selTarget.empNo,st,ev,comp.title,"essay")];if(s==null){ok=false;break;}t+=s;}else{const vs=(comp.questions||[]).map((_,qi)=>scores[SK(selTarget.empNo,st,ev,comp.title,qi)]).filter(v=>v!=null);if(vs.length!==(comp.questions||[]).length){ok=false;break;}t+=vs.reduce((a,b)=>a+b,0);}}return ok?t:null;
-                }).filter(v=>v!==null);
-                const gaAdj=totalsAdj.length?+(totalsAdj.reduce((a,b)=>a+b,0)/totalsAdj.length).toFixed(1):ga;
-                return {st,w,groupAvg:ga,groupAvgAdj:gaAdj,contrib:+(gaAdj*(w/100)).toFixed(1),maxContrib:+(maxTotal2*(w/100)).toFixed(1)};
-              });
-              const weightedTotal=+stageContribs.reduce((a,c)=>a+(c.contrib||0),0).toFixed(1);
-              const pct=maxTotal2?+(weightedTotal/maxTotal2*100).toFixed(1):null;
-
-              // 역량별 가중 점수
-              const compScores=objComps2.map(comp=>{
-                let wsum=0;const maxComp=(comp.questions?.length||0)*4;
-                for(const st of ["본인진단",...STAGES]){
-                  const w=wt[st]||0;if(!w) continue;
-                  const evs2=st==="본인진단"?(getRow(progressRows,selTarget.empNo,"본인진단")?.status==="완료"?[selTarget.empNo]:[]):(getRow(progressRows,selTarget.empNo,st)?.completedBy||[]);
-                  if(!evs2.length) continue;
-                  const st2=evs2.map(ev=>{const vs=(comp.questions||[]).map((_,qi)=>scores[SK(selTarget.empNo,st,ev,comp.title,qi)]).filter(v=>v!=null);return vs.length===(comp.questions||[]).length?vs.reduce((a,b)=>a+b,0):null;}).filter(v=>v!==null);
-                  if(!st2.length) continue;
-                  wsum+=st2.reduce((a,b)=>a+b,0)/st2.length*(w/100);
-                }
-                return {title:comp.title,category:comp.category,score:+wsum.toFixed(1),max:maxComp,pct:maxComp?+(wsum/maxComp*100).toFixed(0):0};
+              const p=model.byEmp[selTarget.empNo];
+              // 역량별 가중 점수 (원점수 기준)
+              const compScores=objComps.map(comp=>{
+                const max=maxScore(comp);
+                const score=round1(p.stages.reduce((a,s)=>a+(s.w>0&&s.evs.length?avgOf(s.evs.map(e=>getEvScore(s.stage,e.ev,comp)))*s.w/100:0),0));
+                return {title:comp.title,category:comp.category,score,max,pct:max?Math.round(score/max*100):0};
               });
 
               // 레이더 데이터
-              const radarLabels=objComps2.map(c=>c.title);
+              const radarLabels=objComps.map(c=>c.title);
               const radarData=compScores.map(c=>c.score);
-              const radarMax=objComps2.length>0?(objComps2[0].questions?.length||0)*4:15;
+              const radarMax=objComps.length>0?(objComps[0].questions?.length||0)*4:15;
 
               // 의견
               const allComments=[];
@@ -2193,25 +2578,23 @@ function EvaluationResults({activeTargets,progressRows,assignments,leaderCompete
 
               return (
                 <div className="space-y-4 max-w-5xl mx-auto">
-                  {wtSum!==100&&<div className="rounded-xl border border-red-700/50 bg-red-50 px-4 py-2 text-xs text-red-700 font-medium">⚠ 가중치 합계 {wtSum}% — 100%로 맞춰야 정확한 결과가 산출됩니다.</div>}
-
                   {/* 헤더 스코어 카드 */}
                   <div className="rounded-2xl overflow-hidden shadow-sm" style={{background:"linear-gradient(135deg,#1e1b4b 0%,#312e81 50%,#4338ca 100%)"}}>
                     <div className="px-6 py-5 flex items-center justify-between flex-wrap gap-4">
                       <div className="text-white">
-                        <div className="text-xs font-semibold opacity-60 mb-1">종합 평가결과 (편향도 조정)</div>
+                        <div className="text-xs font-semibold opacity-60 mb-1">역량평가 종합결과</div>
                         <div className="text-2xl font-bold">{selTarget.name}</div>
                         <div className="text-sm opacity-70 mt-0.5">{selTarget.dept} · {selTarget.title}</div>
                       </div>
-                      <div className="flex items-end gap-5">
-                        <div className="text-center">
-                          <div className="text-5xl font-black text-white tracking-tight">{weightedTotal!==null?weightedTotal:"—"}</div>
-                          <div className="text-indigo-300 text-xs mt-1">/ {maxTotal2}점</div>
-                          {weightedTotalRaw!=null&&weightedTotalRaw!==weightedTotal&&<div className="text-indigo-300/60 text-[10px] mt-0.5">원점수 {weightedTotalRaw}</div>}
-                        </div>
+                      <div className="text-right">
+                        <div className="text-indigo-200 text-xs mb-1">환산점수{p.rank?` · ${p.rank}위`:""}</div>
+                        <div className="text-5xl font-black text-white tracking-tight">{fmt1(p.adjPct)}<span className="text-indigo-300 text-sm font-normal tracking-normal"> / 100</span></div>
+                        {p.adjTotal!==null&&<div className="text-indigo-200 text-xs mt-1.5">원점수 {fmt1(p.rawTotal)} → 조정점수 {fmt1(p.adjTotal)} ({p.max}점 만점)</div>}
                       </div>
                     </div>
                   </div>
+
+                  <ScoreBreakdown K={model} p={p}/>
 
                   {/* 레이더 + 단계별 기여 */}
                   <div className="grid gap-4" style={{gridTemplateColumns:"240px 1fr"}}>
@@ -2225,23 +2608,23 @@ function EvaluationResults({activeTargets,progressRows,assignments,leaderCompete
 
                     {/* 단계별 기여점수 바 */}
                     <div className="rounded-2xl border border-slate-700/50 bg-slate-800 p-5 shadow-xl shadow-sm">
-                      <div className="text-xs font-semibold text-slate-500 mb-4">단계별 가중치 기여점수</div>
+                      <div className="text-xs font-semibold text-slate-500 mb-4">단계별 가중치 기여점수 (조정점수 기준)</div>
                       <div className="space-y-3.5">
-                        {stageContribs.map(({st,w,groupAvg,groupAvgAdj,contrib,maxContrib})=>{
-                          const clr=STAGE_DASH_CLR[st]||"#94a3b8";
-                          const barPct=contrib!==null&&maxContrib?Math.round(contrib/maxContrib*100):0;
+                        {p.stages.map(s=>{
+                          const clr=STAGE_DASH_CLR[s.stage]||"#94a3b8";
+                          const barPct=s.adjAvg!==null&&s.w>0?Math.min(100,Math.max(0,s.adjAvg/p.max*100)):0;
                           return (
-                            <div key={st}>
+                            <div key={s.stage}>
                               <div className="flex items-center justify-between mb-1.5">
                                 <div className="flex items-center gap-2">
                                   <div className="w-2.5 h-2.5 rounded-full" style={{background:clr}}/>
-                                  <span className="text-xs font-semibold text-slate-300">{st}</span>
-                                  <span className="text-[10px] text-slate-400">({w}%)</span>
+                                  <span className="text-xs font-semibold text-slate-300">{s.stage}</span>
+                                  <span className="text-[10px] text-slate-400">({s.w}%)</span>
                                 </div>
                                 <div className="flex items-center gap-2 text-xs">
-                                  {groupAvgAdj!==null
-                                    ?<>{groupAvg!==groupAvgAdj&&<span className="text-slate-600 text-[10px]">원{groupAvg}</span>}<span className="text-slate-500">{groupAvgAdj}/{maxTotal2}</span><span className="font-bold" style={{color:clr}}>+{contrib}</span></>
-                                    :<span className="text-slate-300">미완료</span>}
+                                  {s.adjAvg!==null
+                                    ?<><span className="text-slate-400">{fmt1(s.adjAvg)}/{p.max}</span><span className="font-bold" style={{color:clr}}>+{fmt1(s.adjAvg*s.w/100)}</span></>
+                                    :<span className="text-slate-500">미완료</span>}
                                 </div>
                               </div>
                               <div className="h-2 rounded-full bg-slate-700/50 overflow-hidden">
@@ -2251,8 +2634,8 @@ function EvaluationResults({activeTargets,progressRows,assignments,leaderCompete
                           );
                         })}
                         <div className="pt-3 border-t border-slate-700/50 flex items-center justify-between">
-                          <span className="text-xs font-bold text-slate-300">종합 합산</span>
-                          <span className="text-lg font-black text-indigo-700">{weightedTotal!==null?weightedTotal:"—"}<span className="text-slate-400 text-xs font-normal">/{maxTotal2}</span></span>
+                          <span className="text-xs font-bold text-slate-300">조정점수 합계</span>
+                          <span className="text-lg font-black text-indigo-300">{fmt1(p.adjTotal)}<span className="text-slate-400 text-xs font-normal">/{p.max}</span></span>
                         </div>
                       </div>
                     </div>
@@ -2261,7 +2644,7 @@ function EvaluationResults({activeTargets,progressRows,assignments,leaderCompete
                   {/* 역량별 점수 그리드 */}
                   {compScores.length>0&&(
                     <div className="rounded-2xl border border-slate-700/50 bg-slate-800 p-5 shadow-xl shadow-sm">
-                      <div className="text-xs font-semibold text-slate-500 mb-4">역량별 종합점수 (가중치 반영)</div>
+                      <div className="text-xs font-semibold text-slate-500 mb-4">역량별 종합점수 (원점수 · 가중치 반영)</div>
                       <div className="grid gap-3" style={{gridTemplateColumns:"repeat(auto-fill,minmax(200px,1fr))"}}>
                         {compScores.map(({title,category,score,max,pct:cp})=>(
                           <div key={title} className="rounded-xl border border-slate-700/50 bg-slate-900/40 p-3.5">
@@ -2271,7 +2654,7 @@ function EvaluationResults({activeTargets,progressRows,assignments,leaderCompete
                                 <div className="text-sm font-bold text-slate-200">{title}</div>
                               </div>
                               <div className="text-right">
-                                <div className="text-xl font-black text-indigo-700">{score}</div>
+                                <div className="text-xl font-black text-indigo-300">{score}</div>
                                 <div className="text-[10px] text-slate-400">/{max}</div>
                               </div>
                             </div>
@@ -2324,6 +2707,7 @@ function EvaluationResults({activeTargets,progressRows,assignments,leaderCompete
               );
               const {stageRow, evaluators} = sd;
               const groupTotalAvg = getGroupTotalAvg(stage, evaluators);
+              const adjStage = model.byEmp[selTarget.empNo].stages.find(s=>s.stage===stage);
               return (
                 <div key={stage} className="rounded-2xl border border-slate-700/50 bg-slate-800 overflow-hidden shadow-xl shadow-sm">
                   {/* 단계 헤더 */}
@@ -2332,13 +2716,13 @@ function EvaluationResults({activeTargets,progressRows,assignments,leaderCompete
                       <span className={`text-sm font-bold ${stageTextColors[stage]||"text-slate-300"}`}>{stage}</span>
                       <span className="text-xs text-slate-500">{evaluators.length}명 완료</span>
                       {evaluators.map(ev=>(
-                        <span key={ev} className="rounded-full bg-white/70 border border-white/50 px-2 py-0.5 text-[10px] font-medium text-slate-300">{getPerson(ev).name}</span>
+                        <span key={ev} className="rounded-full bg-white/70 border border-white/50 px-2 py-0.5 text-[10px] font-medium text-slate-600">{getPerson(ev).name}</span>
                       ))}
                     </div>
                     {groupTotalAvg!==null&&(
                       <div className="text-right">
-                        <div className="text-lg font-bold text-slate-100">{groupTotalAvg}<span className="text-slate-400 text-xs font-normal">/{totalMaxScore}</span></div>
-                        <div className="text-[10px] text-slate-500">그룹 총점 평균</div>
+                        <div className="text-lg font-bold text-slate-800">{groupTotalAvg}<span className="text-slate-500 text-xs font-normal">/{totalMaxScore}</span></div>
+                        <div className="text-[10px] text-slate-500">그룹 총점 평균 (원점수)</div>
                       </div>
                     )}
                   </div>
@@ -2361,7 +2745,7 @@ function EvaluationResults({activeTargets,progressRows,assignments,leaderCompete
                           const groupAvg=getGroupAvg(stage,evaluators,comp);
                           const mx=maxScore(comp);
                           return (
-                            <tr key={comp.title} className={ci%2===0?"bg-slate-50/40":""}>
+                            <tr key={comp.title} className={ci%2===0?"bg-slate-700/30":""}>
                               <td className="py-2 pr-4 font-medium text-slate-300">{comp.title}</td>
                               <td className="py-2 px-3 text-center bg-slate-900/40">
                                 {groupAvg!==null?<><span className="font-bold text-slate-100">{groupAvg}</span><span className="text-slate-400 text-[10px]">/{mx}</span></>:<span className="text-slate-300">-</span>}
@@ -2394,20 +2778,31 @@ function EvaluationResults({activeTargets,progressRows,assignments,leaderCompete
                             </tr>
                           );
                         })}
-                        {/* 총점 */}
+                        {/* 총점: 원점수 → 조정점수 */}
                         <tr className="border-t-2 border-slate-600 font-semibold bg-slate-900/40">
-                          <td className="py-2 pr-4 text-slate-200">총점</td>
+                          <td className="py-2 pr-4 text-slate-200">총점 (원점수)</td>
                           <td className="py-2 px-3 text-center bg-slate-700/50">
                             {groupTotalAvg!==null?<><span className="font-bold text-slate-100">{groupTotalAvg}</span><span className="text-slate-400 text-[10px]">/{totalMaxScore}</span></>:<span className="text-slate-300">-</span>}
                           </td>
                           {evaluators.map(ev=>{
                             const total=getEvTotal(stage,ev);
-                            const adjData=biasAdj[selTarget.empNo]?.[stage]?.[ev];
                             return <td key={ev} className="py-2 px-3 text-center">
-                              {total!==null?(<><span className="font-bold text-slate-100">{adjData?adjData.adjusted:total}</span><span className="text-slate-400 text-[10px]">/{totalMaxScore}</span>{adjData&&adjData.adjusted!==total&&<div className="text-[10px] text-slate-500">원{total}</div>}</>):<span className="text-slate-300">-</span>}
+                              {total!==null?<><span className="font-bold text-slate-100">{total}</span><span className="text-slate-400 text-[10px]">/{totalMaxScore}</span></>:<span className="text-slate-300">-</span>}
                             </td>;
                           })}
                         </tr>
+                        {!adjStage.isSelf&&adjStage.evs.length>0&&(
+                          <tr className="font-semibold bg-slate-900/40">
+                            <td className="py-2 pr-4 text-violet-300">조정점수</td>
+                            <td className="py-2 px-3 text-center bg-slate-700/50"><span className="font-bold text-violet-300">{fmt1(adjStage.adjAvg)}</span><span className="text-slate-400 text-[10px]">/{totalMaxScore}</span></td>
+                            {evaluators.map(ev=>{
+                              const e=adjStage.evs.find(x=>x.ev===ev);
+                              return <td key={ev} className="py-2 px-3 text-center">
+                                {e?<><span className="font-bold text-violet-300">{fmt1(e.adjusted)}</span><span className="text-slate-400 text-[10px]">/{totalMaxScore}</span> <span className="text-[10px]"><Delta v={e.adjusted-e.raw}/></span></>:<span className="text-slate-300">-</span>}
+                              </td>;
+                            })}
+                          </tr>
+                        )}
                       </tbody>
                     </table>
                   </div>
@@ -2659,6 +3054,9 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
   const getPersonWeightSum = (empNo) => Object.values(getDPW(empNo)).reduce((a,b)=>a+Number(b),0);
   // 조회용 데이터 (과거 시즌이면 아카이브, 현재면 현재)
   const viewData = adminViewSeasonId===currentSeasonId ? {assignments,progressRows,scores} : (seasonArchive[adminViewSeasonId]||{assignments,progressRows,scores});
+  // 역량 결과 화면과 산식 엑셀이 같은 데이터를 쓴다 (지난 시즌을 조회 중이면 그 시즌 보관 데이터)
+  const compResultData = {activeTargets,progressRows:viewData.progressRows||progressRows,assignments:viewData.assignments||assignments,scores:viewData.scores||scores,leaderCompetencies,memberCompetencies,weights};
+  const seasonNameOf = id => seasons.find(s=>s.id===id)?.name||"";
   const isDirtyTab = t => (t==="matching"&&matchingDirty)||(t==="settings"&&(settingsLeaderDirty||settingsMemberDirty))||(t==="employees"&&employeesDirty)||(t==="season"&&false);
 
   const tryChangeTab = (to) => {
@@ -2879,7 +3277,8 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
           </button>
         ))}
         <div className="ml-auto flex gap-2">
-          <Btn onClick={downloadCsv}>⬇ 엑셀 다운로드</Btn>
+          {tab==="results"&&<Btn onClick={()=>downloadScoreXlsx({comp:buildKindScores("comp",compResultData)},{title:"역량평가 점수 산출 내역",file:"역량평가_점수산출",season:seasonNameOf(adminViewSeasonId)})}>⬇ 엑셀 다운로드 (산식 포함)</Btn>}
+          <Btn onClick={downloadCsv}>{tab==="results"?"⬇ 역량별 점수·의견 (CSV)":"⬇ 엑셀 다운로드"}</Btn>
           <Btn onClick={()=>showToast(`현재 평가 가능 건 ${active}건에 알림을 발송했습니다.`)}>🔔 알림 발송</Btn>
         </div>
       </div>}
@@ -3306,108 +3705,74 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                   );
                 })()}
                 {achAdminTab==="achResults"&&(()=>{
-                  const achBiasAdj=computeAchievementBiasAdj(achScores,achProgress,kpiItems,activeTargets);
-                  const achRows=activeTargets.map(t=>{
-                    const items2=kpiItems[t.empNo]||[];
-                    const maxTot=items2.reduce((a,ii)=>a+ii.weight,0);
-                    const getSS=(stage,useAdj)=>{
-                      const isSD=stage==="자기진단";
-                      const sdRow=getAchRow(achProgress,t.empNo,"자기진단");
-                      const evs=isSD?(sdRow?.status==="완료"?[t.empNo]:[]):(getAchRow(achProgress,t.empNo,stage)?.completedBy||[]);
-                      if(!evs.length||!items2.length) return null;
-                      const tots=evs.map(ev=>{
-                        if(useAdj){const ad=achBiasAdj[t.empNo]?.[stage]?.[ev];if(ad) return ad.adjusted;}
-                        let s2=0,ok=true;for(const ii of items2){const v=achScores[SKA(t.empNo,stage,ev,ii.id)];if(v==null){ok=false;break;}s2+=v;}return ok?s2:null;
-                      }).filter(v=>v!==null);
-                      return tots.length?+(tots.reduce((a,b)=>a+b,0)/tots.length).toFixed(1):null;
-                    };
-                    const achWt=achWeights[t.empNo]!==undefined?achWeights[t.empNo]:{...ACH_WEIGHTS_DEFAULT};
-                    const totalWRaw=getAchWeightedTotal(achScores,achProgress,kpiItems,t.empNo,achWeights);
-                    let wsumAdj=0,hasAnyAdj=false;
-                    for(const st of["자기진단",...ACH_EVAL_STAGES]){
-                      const w=achWt[st]||0;if(!w) continue;
-                      const v=getSS(st,true);if(v==null) continue;
-                      wsumAdj+=v*(w/100);hasAnyAdj=true;
-                    }
-                    const totalWAdj=hasAnyAdj?+wsumAdj.toFixed(1):totalWRaw;
-                    return {t,items2,maxTot,totalWRaw,totalWAdj:totalWAdj!=null?totalWAdj:totalWRaw,
-                      ssRaw:{"자기진단":getSS("자기진단",false),"1차평가":getSS("1차평가",false),"2차평가":getSS("2차평가",false),"3차평가":getSS("3차평가",false)},
-                      ssAdj:{"자기진단":getSS("자기진단",true),"1차평가":getSS("1차평가",true),"2차평가":getSS("2차평가",true),"3차평가":getSS("3차평가",true)}};
-                  }).sort((a,b)=>(b.totalWAdj!=null?b.totalWAdj:-1)-(a.totalWAdj!=null?a.totalWAdj:-1));
-                  const dlCsv=()=>{
-                    const hdr=["순위","사번","이름","부서","직위","KPI수","총배점","자기진단","1차평가(조정/원)","2차평가(조정/원)","3차평가(조정/원)","종합점수(조정/원)"];
-                    const rows=achRows.map((r,i2)=>[i2+1,r.t.empNo,r.t.name,r.t.dept,r.t.title,r.items2.length,r.maxTot,
-                      r.ssAdj["자기진단"]!=null?r.ssAdj["자기진단"]:"-",
-                      r.ssAdj["1차평가"]!=null?r.ssAdj["1차평가"]+"/"+r.ssRaw["1차평가"]:"-",
-                      r.ssAdj["2차평가"]!=null?r.ssAdj["2차평가"]+"/"+r.ssRaw["2차평가"]:"-",
-                      r.ssAdj["3차평가"]!=null?r.ssAdj["3차평가"]+"/"+r.ssRaw["3차평가"]:"-",
-                      r.totalWAdj!=null?r.totalWAdj+"/"+r.totalWRaw:"-"]);
-                    const csv=[hdr,...rows].map(r=>r.map(v=>'"'+String(v)+'"').join(",")).join("\n");
-                    const blob=new Blob(["﻿"+csv],{type:"text/csv;charset=utf-8;"});
-                    const url=URL.createObjectURL(blob);
-                    const a=document.createElement("a");a.href=url;a.download="업적평가결과.csv";
-                    document.body.appendChild(a);a.click();document.body.removeChild(a);URL.revokeObjectURL(url);
-                  };
+                  const K=buildKindScores("ach",{activeTargets,achScores,achProgress,achAssignments,kpiItems,achWeights});
+                  const stageNames=["자기진단",...ACH_EVAL_STAGES], th="px-3 py-2 font-semibold whitespace-nowrap", line=" border-l border-slate-700/60";
                   return (
-                  <div className="max-w-5xl mx-auto space-y-4">
-                    <div className="flex items-center justify-between">
+                  <div className="max-w-6xl mx-auto space-y-4">
+                    <div className="flex items-center justify-between gap-3 flex-wrap">
                       <div>
                         <h2 className="text-lg font-bold text-slate-100">업적평가 결과 순위</h2>
-                        <p className="text-xs text-slate-400 mt-0.5">편향도 조정점수가 기본 표시되며, 괄호 안은 원점수입니다. 행을 클릭하면 평가자별 상세 점수·의견을 볼 수 있습니다.</p>
+                        <p className="text-xs text-slate-400 mt-0.5">지금까지 완료된 평가 {K.ov.n}건으로 계산한 점수이며, 평가가 더 완료되면 달라질 수 있습니다. 행을 클릭하면 점수 산출 과정과 평가자별 KPI 점수·의견을 볼 수 있습니다.</p>
                       </div>
-                      <Btn onClick={dlCsv}>⬇ 엑셀 다운로드</Btn>
+                      <Btn onClick={()=>downloadScoreXlsx({ach:K},{title:"업적평가 점수 산출 내역",file:"업적평가_점수산출",season:seasonNameOf(currentSeasonId)})}>⬇ 엑셀 다운로드 (산식 포함)</Btn>
                     </div>
-                    <div className="rounded-2xl border border-slate-700/50 bg-slate-800 overflow-hidden shadow-xl">
+                    <div className="rounded-2xl border border-slate-700/50 bg-slate-800 overflow-x-auto shadow-xl">
                       <table className="w-full text-sm">
                         <thead className="bg-slate-900/60 text-xs text-slate-400">
-                          <tr>{["순위","피평가자","KPI/배점","자기진단","1차평가","2차평가","3차평가","종합점수(조정)"].map(h=><th key={h} className="px-4 py-3 text-left font-semibold">{h}</th>)}</tr>
+                          <tr>
+                            <th rowSpan={2} className={`${th} text-center`}>순위</th>
+                            <th rowSpan={2} className={`${th} text-left`}>피평가자</th>
+                            <th rowSpan={2} className={`${th} text-left`}>KPI/배점</th>
+                            <th colSpan={4} className={`${th} text-center${line}`}>차수별 조정점수 (아래는 원점수)</th>
+                            <th colSpan={3} className={`${th} text-center text-emerald-400${line}`}>종합 (차수 가중치 적용)</th>
+                          </tr>
+                          <tr className="border-t border-slate-700/40">
+                            {stageNames.map((h,i)=><th key={h} className={`${th} text-center${i?"":line}`}>{h}</th>)}
+                            {["원점수","조정점수","환산점수"].map((h,i)=><th key={h} className={`${th} text-right${i?"":line}`}>{h}</th>)}
+                          </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-700/30">
-                          {achRows.map((r,i2)=>(
-                            <React.Fragment key={r.t.empNo}>
-                            <tr onClick={()=>setAchResultDetail(achResultDetail===r.t.empNo?null:r.t.empNo)} className="hover:bg-slate-700/50 cursor-pointer">
-                              <td className="px-4 py-3">
-                                <span className={"inline-flex items-center justify-center w-7 h-7 rounded-full text-xs font-bold "+(i2===0?"bg-amber-400 text-amber-900":i2===1?"bg-slate-400 text-slate-900":i2===2?"bg-amber-700 text-amber-100":"bg-slate-700 text-slate-300")}>{i2+1}</span>
-                              </td>
-                              <td className="px-4 py-3 text-slate-200 font-medium">{r.t.name}<div className="text-xs text-slate-400">{r.t.dept}</div></td>
-                              <td className="px-4 py-3 text-xs text-slate-400">{r.items2.length}개/{r.maxTot}점</td>
-                              {["자기진단","1차평가","2차평가","3차평가"].map(st=>(
-                                <td key={st} className="px-4 py-3 text-center">
-                                  {r.ssAdj[st]!=null?(
-                                    <><span className="font-semibold text-slate-200">{r.ssAdj[st]}</span>
-                                    {r.ssRaw[st]!==r.ssAdj[st]&&<div className="text-[10px] text-slate-500">원{r.ssRaw[st]}</div>}</>
+                          {[...K.people].sort(byRank).map(p=>(
+                            <React.Fragment key={p.empNo}>
+                            <tr onClick={()=>setAchResultDetail(achResultDetail===p.empNo?null:p.empNo)} className="hover:bg-slate-700/50 cursor-pointer">
+                              <td className="px-3 py-3 text-center"><RankBadge rank={p.rank}/></td>
+                              <td className="px-3 py-3 text-slate-200 font-medium whitespace-nowrap">{p.name}<div className="text-xs text-slate-400">{p.dept}</div></td>
+                              <td className="px-3 py-3 text-xs text-slate-400 whitespace-nowrap">{(kpiItems[p.empNo]||[]).length}개/{p.max}점</td>
+                              {p.stages.map(s=>(
+                                <td key={s.stage} className={`px-3 py-3 text-center ${s.w>0?"":"opacity-50"}`} title={s.w>0?`가중치 ${s.w}%`:"점수에 반영하지 않음 (가중치 0%)"}>
+                                  {s.adjAvg!==null?(
+                                    <><span className="font-semibold text-slate-200">{fmt1(s.adjAvg)}</span>
+                                    {!s.isSelf&&<div className="text-[10px] text-slate-400">원 {fmt1(s.rawAvg)}</div>}</>
                                   ):<span className="text-slate-600">-</span>}
                                 </td>
                               ))}
-                              <td className="px-4 py-3 text-center">
-                                {r.totalWAdj!=null?(<><span className="text-lg font-black text-indigo-400">{r.totalWAdj}</span>
-                                  {r.totalWRaw!=null&&r.totalWRaw!==r.totalWAdj&&<div className="text-[10px] text-slate-500">원{r.totalWRaw}</div>}</>):<span className="text-slate-600">-</span>}
-                              </td>
+                              <ScoreTds kind="ach" p={p}/>
                             </tr>
-                            {achResultDetail===r.t.empNo&&(
-                              <tr><td colSpan={8} className="bg-slate-900/60 px-4 py-4">
+                            {achResultDetail===p.empNo&&(
+                              <tr><td colSpan={10} className="bg-slate-900/60 px-4 py-4">
                                 <div className="space-y-3">
-                                  {["자기진단",...ACH_EVAL_STAGES].map(st=>{
+                                  <ScoreBreakdown K={K} p={p}/>
+                                  {stageNames.map(st=>{
                                     const isSD=st==="자기진단";
-                                    const row=getAchRow(achProgress,r.t.empNo,st);
-                                    const evs=isSD?(row?.status==="완료"?[r.t.empNo]:[]):(row?.completedBy||[]);
+                                    const row=getAchRow(achProgress,p.empNo,st);
+                                    const evs=isSD?(row?.status==="완료"?[p.empNo]:[]):(row?.completedBy||[]);
                                     if(!evs.length) return null;
                                     return (
                                       <div key={st} className="rounded-xl border border-slate-700/50 bg-slate-800 overflow-hidden">
                                         <div className="px-3 py-2 bg-slate-700/50 text-xs font-bold text-slate-200">{st}</div>
                                         {evs.map(ev=>{
-                                          const adjData=achBiasAdj[r.t.empNo]?.[st]?.[ev];
+                                          const e=p.stages.find(s=>s.stage===st).evs.find(x=>x.ev===ev);
                                           const comment=(row?.comments||{})[ev]||(isSD?row?.comment:"")||"";
                                           return (
                                             <div key={ev} className="px-3 py-2.5 border-t border-slate-700/30">
                                               <div className="flex items-center gap-2 mb-1.5">
                                                 <span className="text-xs font-semibold text-slate-200">{getPerson(ev).name}</span>
                                                 <span className="text-[10px] text-slate-500">{getPerson(ev).title}</span>
-                                                {adjData&&<span className="ml-auto text-[10px] text-slate-400">합계 조정 <b className="text-indigo-300">{adjData.adjusted}</b> (원{adjData.raw})</span>}
+                                                {e&&<span className="ml-auto text-[11px] text-slate-400">합계 원점수 <b className="text-slate-200">{+e.raw.toFixed(2)}</b>{!isSD&&<> → 조정점수 <b className="text-emerald-400">{fmt1(e.adjusted)}</b></>}</span>}
                                               </div>
                                               <div className="grid gap-1.5" style={{gridTemplateColumns:"repeat(auto-fill,minmax(160px,1fr))"}}>
-                                                {r.items2.map(item=>{
-                                                  const v=achScores[SKA(r.t.empNo,st,ev,item.id)];
+                                                {(kpiItems[p.empNo]||[]).map(item=>{
+                                                  const v=achScores[SKA(p.empNo,st,ev,item.id)];
                                                   return (
                                                     <div key={item.id} className="rounded-lg bg-slate-900/50 px-2 py-1.5 text-[11px]">
                                                       <div className="text-slate-400 truncate" title={item.title}><KpiCatBadge cat={item.cat} groups={kpiGroupsNow} mini/> {item.title}</div>
@@ -4021,17 +4386,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                 <button onClick={()=>setAdminViewSeasonId(currentSeasonId)} className="ml-auto underline">현재 시즌으로 돌아가기</button>
               </div>
             )}
-            <EvaluationResults
-              activeTargets={activeTargets}
-              progressRows={viewData.progressRows||progressRows}
-              assignments={viewData.assignments||assignments}
-              leaderCompetencies={leaderCompetencies}
-              memberCompetencies={memberCompetencies}
-              scores={viewData.scores||scores}
-              selectedResultTarget={selectedResultTarget}
-              setSelectedResultTarget={setSelectedResultTarget}
-              weights={weights}
-            />
+            <EvaluationResults {...compResultData} selectedResultTarget={selectedResultTarget} setSelectedResultTarget={setSelectedResultTarget}/>
           </div>
         )}
         {evalType==="공통"&&tab==="finalWeights"&&(
@@ -4081,9 +4436,9 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
           <FinalResultsDashboard activeTargets={activeTargets} finalWeights={finalWeights}
             scores={scores} progressRows={progressRows} assignments={assignments}
             leaderCompetencies={leaderCompetencies} memberCompetencies={memberCompetencies}
-            weights={weights} achScores={achScores} achProgress={achProgress}
-            kpiItems={kpiItems} achWeights={achWeights} essayAnswers={essayAnswers}
-            growthSelections={growthSelections} contributions={contributions}/>
+            weights={weights} achScores={achScores} achProgress={achProgress} achAssignments={achAssignments}
+            kpiItems={kpiItems} achWeights={achWeights}
+            growthSelections={growthSelections} contributions={contributions} seasonName={seasonNameOf(currentSeasonId)}/>
         )}
       </div>
         )}
@@ -4180,156 +4535,93 @@ function FinalWeightSetup(props) {
 
 // ── 최종 인사평가: 결과 대시보드 ─────────────────────────────────────────────
 function FinalResultsDashboard(props) {
-  var activeTargets=props.activeTargets, finalWeights=props.finalWeights, scores=props.scores;
-  var progressRows=props.progressRows, assignments=props.assignments;
-  var leaderCompetencies=props.leaderCompetencies, memberCompetencies=props.memberCompetencies;
-  var weights=props.weights, achScores=props.achScores, achProgress=props.achProgress;
-  var kpiItems=props.kpiItems, achWeights=props.achWeights, growthSelections=props.growthSelections||{};
-  var contributions=props.contributions||{};
-  var selState=useState(null);
-  var selEmpNo=selState[0], setSelEmpNo=selState[1];
-  var compBiasAdj=computeCompetencyBiasAdj(scores,progressRows,activeTargets,leaderCompetencies,memberCompetencies);
-  var achBiasAdj=computeAchievementBiasAdj(achScores,achProgress,kpiItems,activeTargets);
+  const {scores,progressRows,leaderCompetencies,memberCompetencies,seasonName} = props;
+  const [selEmpNo,setSelEmpNo] = useState(null);
+  const model = buildScoreModel(props);
+  const ranked = [...model.persons].sort(byRank), rankedCnt = ranked.filter(p=>p.rank).length;
+  const sel = selEmpNo ? model.byEmp[selEmpNo] : null;
 
-  function getCompMax(comps){
-    return comps.filter(function(c){return c.type!=="essay";}).reduce(function(a,c){return a+(c.questions?c.questions.length:0)*4;},0)
-      +comps.filter(function(c){return c.type==="essay";}).reduce(function(a,c){return a+(c.maxScore||30);},0);
-  }
-  function getAchMax(empNo){return (kpiItems[empNo]||[]).reduce(function(a,i){return a+(i.weight||0);},0);}
-  function getWeightedTotalAdjusted(empNo,comps,wts){
-    var maxTotal=comps.filter(function(c){return c.type!=="essay";}).reduce(function(a,c){return a+(c.questions?c.questions.length:0)*4;},0)+comps.filter(function(c){return c.type==="essay";}).reduce(function(a,c){return a+(c.maxScore||30);},0);
-    if(!maxTotal) return null;
-    var wsum=0,wtotal=0;
-    var allSt=["본인진단",...STAGES];
-    for(var si=0;si<allSt.length;si++){
-      var st=allSt[si];var w=wts[st]||0;if(!w)continue;
-      var evs;
-      if(st==="본인진단"){var sdRow=getRow(progressRows,empNo,"본인진단");evs=sdRow?.status==="완료"?[empNo]:[];}
-      else{evs=getRow(progressRows,empNo,st)?.completedBy||[];}
-      if(!evs.length)continue;
-      var totals=evs.map(function(ev){
-        var adjData=(compBiasAdj[empNo]&&compBiasAdj[empNo][st]&&compBiasAdj[empNo][st][ev]);
-        if(adjData)return adjData.adjusted;
-        var t=0,ok=true;
-        for(var ci=0;ci<comps.length;ci++){var comp=comps[ci];
-          if(comp.type==="essay"){var s=scores[SK(empNo,st,ev,comp.title,"essay")];if(s==null){ok=false;break;}t+=s;}
-          else{var vs=(comp.questions||[]).map(function(_,qi){return scores[SK(empNo,st,ev,comp.title,qi)];}).filter(function(v){return v!=null;});if(vs.length!==(comp.questions||[]).length){ok=false;break;}t+=vs.reduce(function(a,b){return a+b;},0);}
-        }
-        return ok?t:null;
-      }).filter(function(v){return v!==null;});
-      if(!totals.length)continue;
-      wsum+=(totals.reduce(function(a,b){return a+b;},0)/totals.length)*(w/100);wtotal+=w;
-    }
-    if(!wtotal)return null;
-    return +wsum.toFixed(1);
-  }
-  function getAchWeightedTotalAdjusted(empNo,achWts){
-    var items=kpiItems[empNo]||[];
-    if(!items.length) return null;
-    var wsum=0,hasAny=false;
-    var allSt=["자기진단",...ACH_EVAL_STAGES];
-    for(var si=0;si<allSt.length;si++){
-      var st=allSt[si];var w=achWts[st]||0;if(!w)continue;
-      var evs;
-      if(st==="자기진단"){var sdRow=getAchRow(achProgress,empNo,"자기진단");evs=sdRow?.status==="완료"?[empNo]:[];}
-      else{evs=getAchRow(achProgress,empNo,st)?.completedBy||[];}
-      if(!evs.length)continue;
-      var totals=evs.map(function(ev){
-        var adjData=(achBiasAdj[empNo]&&achBiasAdj[empNo][st]&&achBiasAdj[empNo][st][ev]);
-        if(adjData)return adjData.adjusted;
-        var t=0,ok=true;
-        for(var ii=0;ii<items.length;ii++){var s=achScores[SKA(empNo,st,ev,items[ii].id)];if(s==null){ok=false;break;}t+=s;}
-        return ok?t:null;
-      }).filter(function(v){return v!==null;});
-      if(!totals.length)continue;
-      wsum+=(totals.reduce(function(a,b){return a+b;},0)/totals.length)*(w/100);hasAny=true;
-    }
-    return hasAny?+wsum.toFixed(1):null;
-  }
-  function calcFinal(empNo){
-    var comps=getComps(getPerson(empNo).title,leaderCompetencies,memberCompetencies);
-    var compAdj=getWeightedTotalAdjusted(empNo,comps,getPersonWeights(weights,empNo));
-    var compRaw=getWeightedTotal(scores,progressRows,empNo,comps,getPersonWeights(weights,empNo));
-    var compMax=getCompMax(comps);
-    var compPctRaw=(compMax&&compRaw!=null)?(compRaw/compMax*100):null;
-    var compPct=(compMax&&compAdj!=null)?(compAdj/compMax*100):compPctRaw;
-    var achWt=achWeights[empNo]!==undefined?achWeights[empNo]:{...ACH_WEIGHTS_DEFAULT};
-    var achAdj=getAchWeightedTotalAdjusted(empNo,achWt);
-    var achRaw=getAchWeightedTotal(achScores,achProgress,kpiItems,empNo,achWeights);
-    var achMax=getAchMax(empNo);
-    var achPctRaw=(achMax&&achRaw!=null)?(achRaw/achMax*100):null;
-    var achPct=(achMax&&achAdj!=null)?(achAdj/achMax*100):achPctRaw;
-    var fw=finalWeights[empNo]||{ach:50,comp:50};
-    var fin=null;
-    if(compPct!=null&&achPct!=null) fin=+(compPct*(fw.comp/100)+achPct*(fw.ach/100)).toFixed(1);
-    else if(compPct!=null) fin=+compPct.toFixed(1);
-    else if(achPct!=null) fin=+achPct.toFixed(1);
-    var gs_=(growthSelections[empNo]||{});var growthScore=gs_.status==="완료"&&gs_.score!=null&&gs_.selfDiagStatus!=="미완료"?gs_.score:null;
-    var contributionScore=contributions[empNo]!=null?contributions[empNo]:null;
-    var finalWithGrowth=fin!=null?+(fin+(growthScore||0)+(contributionScore||0)).toFixed(1):null;
-    return {compPct:compPct!=null?+compPct.toFixed(1):null,compPctRaw:compPctRaw!=null?+compPctRaw.toFixed(1):null,achPct:achPct!=null?+achPct.toFixed(1):null,achPctRaw:achPctRaw!=null?+achPctRaw.toFixed(1):null,fin:fin,growthScore:growthScore,contributionScore:contributionScore,finalWithGrowth:finalWithGrowth,fw:fw};
-  }
-  var ranked=activeTargets.map(function(t){
-    var res=calcFinal(t.empNo);
-    return {empNo:t.empNo,name:t.name,dept:t.dept,title:t.title,compPct:res.compPct,compPctRaw:res.compPctRaw,achPct:res.achPct,achPctRaw:res.achPctRaw,fin:res.fin,growthScore:res.growthScore,contributionScore:res.contributionScore,finalWithGrowth:res.finalWithGrowth,fw:res.fw};
-  }).sort(function(a,b){return (b.finalWithGrowth!=null?b.finalWithGrowth:-1)-(a.finalWithGrowth!=null?a.finalWithGrowth:-1);});
-
-  var sel=ranked.find(function(r){return r.empNo===selEmpNo;})||null;
-
-  if(sel){
-    var rank=ranked.findIndex(function(r){return r.empNo===sel.empNo;})+1;
-    var comps=getComps(sel.title,leaderCompetencies,memberCompetencies);
-    var compMax=getCompMax(comps);
+  if (sel) {
+    const comps = getComps(sel.title,leaderCompetencies,memberCompetencies);
+    const card = "rounded-2xl border bg-slate-900 p-4 flex flex-col justify-center shadow-lg";
+    const kindCard = (kind,label,p) => (
+      <div className={`${card} ${SCORE_THEME[kind].bd}`}>
+        <div className={`text-xs font-semibold mb-1 ${SCORE_THEME[kind].tx}`}>{label} 환산점수</div>
+        <div className="text-3xl font-black text-white">{fmt1(p.adjPct)}<span className="text-xs font-normal text-slate-400"> / 100</span></div>
+        <div className="text-[11px] text-slate-400 mt-1">{p.adjTotal===null?"완료된 평가가 없습니다.":`원점수 ${fmt1(p.rawTotal)} → 조정점수 ${fmt1(p.adjTotal)} (${p.max}점 만점)`}</div>
+        <div className="mt-2 h-1.5 bg-slate-700 rounded-full overflow-hidden"><div className={`h-full rounded-full ${SCORE_THEME[kind].bar}`} style={{width:Math.min(100,Math.max(0,p.adjPct||0))+"%"}}/></div>
+      </div>
+    );
+    const both = sel.ach.adjPct!==null&&sel.comp.adjPct!==null, num = "px-4 py-2.5 text-right whitespace-nowrap";
+    // 원점수 → 편향도 조정 → 환산점수 한 줄 (모두 100점 기준)
+    const row = (label,raw,adj,how,cls,strong) => (
+      <tr className={strong?"bg-slate-900/50":""}>
+        <td className={`px-4 py-2.5 font-semibold whitespace-nowrap ${cls}`}>{label}</td>
+        <td className={`${num} text-slate-300`}>{fmt1(raw)}</td>
+        <td className={`${num} font-semibold`}>{raw!=null&&adj!=null?<Delta v={adj-raw}/>:"—"}</td>
+        <td className={`${num} ${strong?"text-lg font-black text-white":"font-bold text-slate-100"}`}>{fmt1(adj)}</td>
+        <td className={`${num} text-slate-400`}>{how}</td>
+      </tr>
+    );
     return (
       <div className="flex flex-col h-full overflow-hidden bg-slate-950">
         <div className="shrink-0 border-b border-slate-800 bg-slate-900 px-6 py-3 flex items-center gap-3">
-          <button onClick={function(){setSelEmpNo(null);}} className="text-slate-400 hover:text-slate-200 text-sm">{"← 순위 목록"}</button>
+          <button onClick={()=>setSelEmpNo(null)} className="text-slate-400 hover:text-slate-200 text-sm">← 순위 목록</button>
           <span className="text-slate-700">|</span>
-          <span className="text-slate-300 font-semibold">{sel.name+" · "+sel.dept}</span>
-          <span className="ml-auto rounded-full bg-indigo-900/40 border border-indigo-700/50 px-3 py-1 text-xs text-indigo-400 font-semibold">{"#"+rank+"위"}</span>
+          <span className="text-slate-300 font-semibold">{sel.name} · {sel.dept}</span>
+          {sel.rank&&<span className="ml-auto rounded-full bg-indigo-900/40 border border-indigo-700/50 px-3 py-1 text-xs text-indigo-400 font-semibold">#{sel.rank}위</span>}
         </div>
         <div className="flex-1 overflow-y-auto p-6">
-          <div className="max-w-4xl mx-auto space-y-4">
-            <div className="grid grid-cols-4 gap-3">
-              <div className="col-span-1 rounded-2xl border border-indigo-700/40 bg-slate-900 p-5 flex flex-col items-center justify-center text-center shadow-xl">
-                <div className="text-xs text-indigo-400 font-semibold mb-1">최종 인사평가</div>
-                <div className="text-5xl font-black text-white">{sel.finalWithGrowth!=null?sel.finalWithGrowth:"—"}</div>
-                <div className="text-xs text-indigo-300 mt-1">{"/ 105점 (가산점 포함)"}</div>
-                <div className="mt-1 text-xs text-indigo-400">{"역량 "+sel.fin+"점 + 성장 "+(sel.growthScore!=null?sel.growthScore:"—")+"점"}</div>
+          <div className="max-w-5xl mx-auto space-y-4">
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className={`${card} border-indigo-700/40 items-center text-center`}>
+                <div className="text-xs text-indigo-400 font-semibold mb-1">최종점수</div>
+                <div className="text-5xl font-black text-white">{fmt1(sel.final)}</div>
+                <div className="text-xs text-indigo-300 mt-1">기본 {fmt1(sel.base)} + 성장 {sel.growth??0} + 공헌 {sel.contrib??0}</div>
+                <div className="mt-1 text-[11px] text-slate-400">기본 100점 + 가산점 최대 10점</div>
               </div>
-              <div className="rounded-2xl border border-emerald-700/40 bg-slate-900 p-4 flex flex-col justify-center shadow-lg">
-                <div className="text-xs text-emerald-400 font-semibold mb-1">업적평가 (조정)</div>
-                <div className="text-3xl font-black text-white">{sel.achPct!=null?sel.achPct:"—"}</div>
-                <div className="text-xs text-emerald-400 mt-1">{"/ 100점"}</div>
-                {sel.achPctRaw!=null&&sel.achPctRaw!==sel.achPct&&<div className="text-[10px] text-slate-500 mt-0.5">원점수 {sel.achPctRaw}</div>}
-                <div className="mt-2 h-1.5 bg-slate-700 rounded-full overflow-hidden">
-                  <div className="h-full bg-emerald-500 rounded-full" style={{width:(sel.achPct||0)+"%"}}/>
-                </div>
-              </div>
-              <div className="rounded-2xl border border-violet-700/40 bg-slate-900 p-4 flex flex-col justify-center shadow-lg">
-                <div className="text-xs text-violet-400 font-semibold mb-1">역량평가 (조정)</div>
-                <div className="text-3xl font-black text-white">{sel.compPct!=null?sel.compPct:"—"}</div>
-                <div className="text-xs text-violet-400 mt-1">{"/ 100점"}</div>
-                {sel.compPctRaw!=null&&sel.compPctRaw!==sel.compPct&&<div className="text-[10px] text-slate-500 mt-0.5">원점수 {sel.compPctRaw}</div>}
-                <div className="mt-2 h-1.5 bg-slate-700 rounded-full overflow-hidden">
-                  <div className="h-full bg-violet-500 rounded-full" style={{width:(sel.compPct||0)+"%"}}/>
-                </div>
-              </div>
-              <div className="rounded-2xl border border-amber-700/40 bg-slate-900 p-4 flex flex-col items-center justify-center shadow-lg">
+              {kindCard("ach","업적",sel.ach)}
+              {kindCard("comp","역량",sel.comp)}
+              <div className={`${card} border-amber-700/40 items-center text-center`}>
                 <div className="text-xs text-amber-400 font-semibold mb-1">전체 순위</div>
-                <div className="text-4xl font-black text-amber-300">{"#"+rank}</div>
-                <div className="text-xs text-amber-500 mt-1">{"/ "+ranked.length+"명"}</div>
+                <div className="text-4xl font-black text-amber-300">{sel.rank?"#"+sel.rank:"—"}</div>
+                <div className="text-xs text-amber-500 mt-1">/ {rankedCnt}명</div>
+                {sel.rank&&sel.rankRaw!==sel.rank&&<div className="text-[11px] text-slate-400 mt-1">조정 전 {sel.rankRaw}위</div>}
               </div>
             </div>
+
+            <div className="rounded-2xl border border-indigo-700/40 bg-slate-800 overflow-hidden shadow-xl">
+              <div className="px-5 py-3 border-b border-slate-700/50"><h3 className="text-sm font-bold text-slate-200">최종점수 산출 과정</h3></div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="bg-slate-900/50 text-xs text-slate-400">
+                    <tr>{["구분","원점수 (100점 기준)","편향도 조정","환산점수","계산"].map((h,i)=><th key={h} className={`px-4 py-2 font-semibold whitespace-nowrap ${i?"text-right":"text-left"}`}>{h}</th>)}</tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-700/30">
+                    {row("업적평가",sel.ach.rawPct,sel.ach.adjPct,both?`× ${sel.fw.ach}% = ${fmt2(sel.ach.adjPct*sel.fw.ach/100)}`:"—",SCORE_THEME.ach.tx)}
+                    {row("역량평가",sel.comp.rawPct,sel.comp.adjPct,both?`× ${sel.fw.comp}% = ${fmt2(sel.comp.adjPct*sel.fw.comp/100)}`:"—",SCORE_THEME.comp.tx)}
+                    {row("기본점수",sel.baseRaw,sel.base,both?"업적 + 역량":sel.base===null?"—":"평가가 있는 쪽만 반영","text-slate-200")}
+                    <tr>
+                      <td className="px-4 py-2.5 font-semibold text-amber-400">가산점</td>
+                      <td colSpan={3} className={`${num} text-slate-300`}>성장 <b className="text-green-400">+{sel.growth??0}</b> <span className="text-slate-500">·</span> 공헌 <b className="text-amber-400">+{sel.contrib??0}</b></td>
+                      <td className={`${num} text-slate-400`}>각각 최대 5점</td>
+                    </tr>
+                    {row("최종점수",sel.finalRaw,sel.final,"기본점수 + 가산점","text-indigo-300",true)}
+                  </tbody>
+                </table>
+              </div>
+              <p className="px-5 py-2.5 border-t border-slate-700/50 text-[11px] text-slate-400">'원점수' 열은 편향도를 조정하지 않았을 때의 점수입니다(비교용). 반올림하기 전 값으로 계산하므로 보이는 숫자를 손으로 더하면 0.1점쯤 다를 수 있습니다.</p>
+            </div>
+
+            <ScoreBreakdown K={model.ach} p={sel.ach}/>
+            <ScoreBreakdown K={model.comp} p={sel.comp}/>
+
             <div className="rounded-2xl border border-slate-700/50 bg-slate-800 p-5">
-              <h3 className="text-sm font-bold text-slate-200 mb-4">역량별 점수</h3>
+              <h3 className="text-sm font-bold text-slate-200 mb-4">역량별 점수 <span className="text-xs font-normal text-slate-400">(원점수 평균)</span></h3>
               <div className="space-y-3">
-                {comps.map(function(comp){
-                  var stageAvgs=["본인진단",...STAGES].map(function(st){
-                    return getCompStageScore(scores,progressRows,sel.empNo,st,comp.title,comp.questions,comp.type==="essay");
-                  }).filter(function(v){return v!=null;});
-                  var avg=stageAvgs.length?+(stageAvgs.reduce(function(a,b){return a+b;},0)/stageAvgs.length).toFixed(1):null;
-                  var maxV=comp.type==="essay"?(comp.maxScore||30):(comp.questions?comp.questions.length:0)*4;
+                {comps.map(comp=>{
+                  const stageAvgs = ["본인진단",...STAGES].map(st=>getCompStageScore(scores,progressRows,sel.empNo,st,comp.title,comp.questions,comp.type==="essay")).filter(v=>v!=null);
+                  const avg = stageAvgs.length ? round1(avgOf(stageAvgs)) : null, maxV = getCompMax([comp]);
                   return (
                     <div key={comp.title}>
                       <div className="flex justify-between mb-1">
@@ -4344,89 +4636,74 @@ function FinalResultsDashboard(props) {
                 })}
               </div>
             </div>
-            {(()=>{
-              var blocks=[
-                {label:"📊 역량평가 편향도 조정 내역",data:compBiasAdj[sel.empNo]},
-                {label:"📈 업적평가 편향도 조정 내역",data:achBiasAdj[sel.empNo]},
-              ].filter(function(b){return b.data&&Object.keys(b.data).length>0;});
-              if(!blocks.length) return null;
-              return blocks.map(function(b){
-                return (
-                  <div key={b.label} className="rounded-2xl border border-slate-700/50 bg-slate-800 p-5">
-                    <h3 className="text-sm font-bold text-slate-200 mb-3">{b.label}</h3>
-                    <div className="space-y-2">
-                      {Object.keys(b.data).map(function(st){
-                        return Object.keys(b.data[st]).map(function(ev){
-                          var d=b.data[st][ev];
-                          return (
-                            <div key={st+ev} className="flex items-center gap-3 text-xs bg-slate-900/40 rounded-xl px-3 py-2 flex-wrap">
-                              <span className="font-semibold text-slate-300 w-28 shrink-0">{getPerson(ev).name} · {st}</span>
-                              <span className="text-slate-400">원점수 <span className="text-white font-bold">{d.raw}</span></span>
-                              <span className="text-slate-600">→</span>
-                              <span className="text-indigo-400">조정 <span className="text-indigo-200 font-bold">{d.adjusted}</span></span>
-                              <span className="text-slate-600 ml-auto">평가자평균 {d.evMean}/표준편차 {d.evStd} · 전체평균 {d.ovMean}/전체표준편차 {d.ovStd}</span>
-                            </div>
-                          );
-                        });
-                      })}
-                    </div>
-                  </div>
-                );
-              });
-            })()}
           </div>
         </div>
       </div>
     );
   }
 
-  function dlCsv(){
-    var hdr=["순위","사번","이름","부서","직위","업적(정규화)","역량(정규화)","업적가중치","역량가중치","합산점수","성장(가산점)","최종점수"];
-    var rows=ranked.map(function(r,i){return [i+1,r.empNo,r.name,r.dept,r.title,r.achPct!=null?r.achPct:"-",r.compPct!=null?r.compPct:"-",r.fw.ach,r.fw.comp,r.fin!=null?r.fin:"-",r.growthScore!=null?r.growthScore:"-",r.finalWithGrowth!=null?r.finalWithGrowth:"-"];});
-    var csv=[hdr,...rows].map(function(r){return r.map(function(v){return '"'+String(v)+'"';}).join(",");}).join("\n");
-    var blob=new Blob(["﻿"+csv],{type:"text/csv;charset=utf-8;"});
-    var url=URL.createObjectURL(blob);
-    var a=document.createElement("a");a.href=url;a.download="최종인사평가.csv";
-    document.body.appendChild(a);a.click();document.body.removeChild(a);URL.revokeObjectURL(url);
-  }
-
+  // 점수에 영향을 주는 설정 점검 ('평가자 매칭'의 차수별 가중치)
+  const stagesOf = p => [...p.ach.stages,...p.comp.stages].filter(s=>s.w>0);
+  const checks = [
+    [ranked.filter(p=>stagesOf(p).some(s=>s.isSelf)),"자기평가가 점수에 들어가는 사람","인사평가 설명은 자기평가를 최종 점수에 반영하지 않는 기준입니다. 자기진단·본인진단 가중치를 확인하세요."],
+    [ranked.filter(p=>stagesOf(p).some(s=>s.noEv&&!s.evs.length)),"평가자가 없는 차수에 가중치가 있는 사람","그 차수는 0점으로 들어갑니다. 가중치를 0%로 바꾸고 다른 차수에 나눠 주세요."],
+    [ranked.filter(p=>p.ach.wtSum!==100||p.comp.wtSum!==100),"차수별 가중치 합계가 100%가 아닌 사람","100%로 맞춰야 점수가 정확합니다."],
+  ].filter(([list])=>list.length);
+  const th = "px-3 py-2 font-semibold whitespace-nowrap", line = " border-l border-slate-700/60";
   return (
     <div className="flex-1 overflow-y-auto bg-slate-900 p-6">
-      <div className="max-w-4xl mx-auto space-y-4">
-        <div className="flex items-center justify-between">
+      <div className="max-w-7xl mx-auto space-y-4">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
           <div>
             <h2 className="text-xl font-bold text-slate-100">인사평가 최종 결과</h2>
-            <p className="text-xs text-slate-400 mt-1">이름 클릭 시 개인 상세 대시보드를 볼 수 있습니다.</p>
+            <p className="text-xs text-slate-400 mt-1">지금까지 완료된 평가(업적 {model.ach.ov.n}건 · 역량 {model.comp.ov.n}건)로 계산한 점수이며, 평가가 더 완료되면 달라질 수 있습니다. 이름을 클릭하면 산출 과정을 볼 수 있습니다.</p>
           </div>
-          <Btn onClick={dlCsv}>⬇ 엑셀 다운로드</Btn>
+          <Btn onClick={()=>downloadScoreXlsx(model,{title:"인사평가 점수 산출 내역",file:"인사평가_점수산출",season:seasonName})}>⬇ 엑셀 다운로드 (산식 포함)</Btn>
         </div>
-        <div className="rounded-2xl border border-slate-700/50 bg-slate-800 overflow-hidden shadow-xl">
+        {checks.length>0&&(
+          <div className="rounded-xl border border-amber-700/50 bg-amber-900/20 px-4 py-3 text-xs text-amber-200 space-y-1.5">
+            <p className="font-semibold text-amber-400">⚠ 점수를 확정하기 전에 업적·역량 '평가자 매칭'의 가중치를 확인하세요.</p>
+            {checks.map(([list,what,todo])=><p key={what}>· {what} <b>{list.length}명</b> ({list.slice(0,5).map(p=>p.name).join(", ")}{list.length>5?" 외":""}) — {todo}</p>)}
+          </div>
+        )}
+        <div className="rounded-2xl border border-slate-700/50 bg-slate-800 overflow-x-auto shadow-xl">
           <table className="w-full text-sm">
-            <thead className="bg-slate-900/60">
-              <tr>{["순위","이름/부서","업적점수","역량점수","업적가중치","역량가중치","합산점수","성장(가산)","공헌도","최종점수"].map(function(h){return <th key={h} className="px-4 py-3 text-left text-xs font-semibold text-slate-400">{h}</th>;})}</tr>
+            <thead className="bg-slate-900/60 text-xs text-slate-400">
+              <tr>
+                <th rowSpan={2} className={`${th} text-center`}>순위</th>
+                <th rowSpan={2} className={`${th} text-left`}>이름/부서</th>
+                <th colSpan={3} className={`${th} text-center text-emerald-400${line}`}>업적평가</th>
+                <th colSpan={3} className={`${th} text-center text-violet-400${line}`}>역량평가</th>
+                <th colSpan={5} className={`${th} text-center text-indigo-300${line}`}>최종평가</th>
+              </tr>
+              <tr className="border-t border-slate-700/40">
+                {["ach","comp"].flatMap(k=>["원점수","조정점수","환산점수"].map((h,i)=><th key={k+h} className={`${th} text-right${i?"":line}`}>{h}</th>))}
+                {["업적 : 역량","기본점수","성장 · 공헌","조정 전 최종","최종점수"].map((h,i)=><th key={h} className={`${th} text-right${i?"":line}`}>{h}</th>)}
+              </tr>
             </thead>
             <tbody className="divide-y divide-slate-700/30">
-              {ranked.map(function(r,i){return (
-                <tr key={r.empNo} onClick={function(){setSelEmpNo(r.empNo);}} className="hover:bg-indigo-900/20 cursor-pointer">
-                  <td className="px-4 py-3">
-                    <span className={"inline-flex items-center justify-center w-8 h-8 rounded-full font-black text-sm "+(i===0?"bg-amber-400 text-amber-900":i===1?"bg-slate-400 text-slate-900":i===2?"bg-amber-700 text-amber-100":"bg-slate-700 text-slate-300")}>{i+1}</span>
+              {ranked.map(p=>(
+                <tr key={p.empNo} onClick={()=>setSelEmpNo(p.empNo)} className="hover:bg-indigo-900/20 cursor-pointer">
+                  <td className="px-3 py-3 text-center"><RankBadge rank={p.rank}/></td>
+                  <td className="px-3 py-3 whitespace-nowrap">
+                    <div className="font-semibold text-slate-200">{p.name}</div>
+                    <div className="text-xs text-slate-500">{p.dept} · {p.title}</div>
                   </td>
-                  <td className="px-4 py-3">
-                    <div className="font-semibold text-slate-200">{r.name}</div>
-                    <div className="text-xs text-slate-500">{r.dept+" · "+r.title}</div>
-                  </td>
-                  <td className="px-4 py-3 text-xs font-semibold text-emerald-400">{r.achPct!=null?r.achPct:"—"}{r.achPctRaw!=null&&r.achPctRaw!==r.achPct&&<span className="text-[10px] text-slate-500 ml-1">(원{r.achPctRaw})</span>}</td>
-                  <td className="px-4 py-3 text-xs font-semibold text-violet-400">{r.compPct!=null?r.compPct:"—"}{r.compPctRaw!=null&&r.compPctRaw!==r.compPct&&<span className="text-[10px] text-slate-500 ml-1">(원{r.compPctRaw})</span>}</td>
-                  <td className="px-4 py-3 text-xs text-slate-400">{r.fw.ach+"%"}</td>
-                  <td className="px-4 py-3 text-xs text-slate-400">{r.fw.comp+"%"}</td>
-                  <td className="px-4 py-3 text-xs font-semibold text-slate-400">{r.fin!=null?r.fin:"—"}</td>
-                  <td className="px-4 py-3 text-center">{r.growthScore!=null?<span className="text-sm font-bold text-green-400">+{r.growthScore}</span>:<span className="text-slate-600">-</span>}</td>
-                  <td className="px-4 py-3 text-center">{r.contributionScore!=null?<span className="text-sm font-bold text-amber-400">+{r.contributionScore}</span>:<span className="text-slate-600">-</span>}</td>
-                  <td className="px-4 py-3">{r.finalWithGrowth!=null?<span className="text-xl font-black text-indigo-300">{r.finalWithGrowth}</span>:<span className="text-slate-600 text-xs">미집계</span>}</td>
+                  <ScoreTds kind="ach" p={p.ach}/>
+                  <ScoreTds kind="comp" p={p.comp}/>
+                  <td className="px-3 py-3 text-right text-xs text-slate-400 whitespace-nowrap">{p.fw.ach} : {p.fw.comp}</td>
+                  <td className="px-3 py-3 text-right text-slate-300">{fmt1(p.base)}</td>
+                  <td className="px-3 py-3 text-right text-xs whitespace-nowrap">{p.growth!=null?<span className="font-bold text-green-400">+{p.growth}</span>:<span className="text-slate-500">-</span>} <span className="text-slate-600">·</span> {p.contrib!=null?<span className="font-bold text-amber-400">+{p.contrib}</span>:<span className="text-slate-500">-</span>}</td>
+                  <td className="px-3 py-3 text-right text-slate-400">{fmt1(p.finalRaw)}</td>
+                  <td className="px-3 py-3 text-right">{p.final!=null?<React.Fragment><div className="text-xl leading-6 font-black text-indigo-300">{fmt1(p.final)}</div><div className="text-[10px]"><Delta v={p.final-p.finalRaw}/></div></React.Fragment>:<span className="text-slate-500 text-xs">미집계</span>}</td>
                 </tr>
-              );})}
+              ))}
             </tbody>
           </table>
+        </div>
+        <div className="text-[11px] text-slate-400 leading-relaxed">
+          <p>· 원점수 = 평가자가 준 점수의 차수별 가중 합계 → 조정점수 = 평가자 편향도를 조정한 가중 합계 (아래 작은 숫자는 조정폭) → 환산점수 = 조정점수 ÷ 만점 × 100</p>
+          <p>· 최종점수 = 업적 환산점수 × 비율 + 역량 환산점수 × 비율 (여기까지가 기본점수) + 성장 + 공헌 · '조정 전 최종'은 편향도를 조정하지 않았을 때의 점수로, 비교용입니다.</p>
         </div>
       </div>
     </div>
