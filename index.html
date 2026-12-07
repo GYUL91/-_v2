@@ -14,6 +14,9 @@
   <style>
     body{margin:0;background:#0f172a;color:#f1f5f9;}
     *{box-sizing:border-box;}
+    /* 마감된 시즌의 직원 화면: 입력칸과 버튼이 보이기만 하고 눌리지 않는다 */
+    fieldset:disabled button{pointer-events:none;opacity:.6;}
+    fieldset:disabled :is(input,textarea,select){opacity:.8;cursor:default;}
   </style>
 </head>
 <body>
@@ -50,6 +53,7 @@
   //     행(id/사번) 단위로 3-way 병합하고, 그 사이 아무도 저장하지 않았을 때만 쓴다(updateTime 사전조건, 충돌 시 재시도).
   //     같은 행을 동시에 고친 경우 필드별로 합치고, 완료자(completedBy)는 합집합 → 상태·진행률은 resolvers 로 재계산.
   //  4. 저장 실패는 fs-save 이벤트로 화면에 알리고 자동 재시도한다.
+  //  5. 앱이 등록한 guard 가 저장 직전에 막으면(시즌 마감 등) 저장하지 않고, 다시 시도하지도 않고 화면에 알린다.
   window.FS = {
     COL: "hr_megaline",
     BASE: "https://firestore.googleapis.com/v1/projects/" + FIREBASE_CONFIG.projectId + "/databases/(default)/documents",
@@ -66,6 +70,7 @@
       "people:data":     function (p) { return p ? p.empNo : null; }
     },
     resolvers: {},      // 앱이 등록: 동시 제출로 합쳐진 행의 상태·진행률 재계산 함수
+    guard: null,        // 앱이 등록: 바뀐 내용을 저장하기 직전에 부른다. refused 를 붙인 오류를 던지면 그 저장을 버린다
     _base: {}, _pending: {}, _timers: {}, _running: {}, _failed: {},
     _toFS(v) {
       if (v === null || v === undefined) return {nullValue: null};
@@ -176,6 +181,9 @@
       return Object.keys(r.data).length ? r.data : null;
     },
 
+    // 일부 필드의 지금 서버 값만 읽는다 (저장 기준은 바꾸지 않는다)
+    async peek(docName, fields) { return (await this._getRaw(docName, 2, fields)).data; },
+
     // ── 자동저장 ── 앱 상태가 바뀔 때마다 호출된다. 마지막 변경 후 DEBOUNCE 뒤에 "바뀐 부분만" 저장.
     save(docName, next) {
       this._pending[docName] = next;
@@ -212,6 +220,11 @@
               await self._saveOnce(docName, next);
               if (self._failed[docName]) { delete self._failed[docName]; self._emit("recovered", docName); }
             } catch(e) {
+              if (e && e.refused) {   // 저장하면 안 되는 상태라 다시 보내도 같다
+                delete self._pending[docName]; delete self._failed[docName];
+                self._emit("refused", docName, e.message);
+                return;
+              }
               if (!(docName in self._pending)) self._pending[docName] = next;   // 새 변경이 없으면 이번 것을 다시 대기
               const n = (self._failed[docName] || 0) + 1;
               self._failed[docName] = n;
@@ -241,6 +254,8 @@
         this._diff(base[f], local[f], [f], ops);
         if (ops.length > this.MAX_PATHS) merge.push(f); else Array.prototype.push.apply(fast, ops);
       }
+      if (!fast.length && !merge.length) return;
+      if (this.guard) await this.guard(docName);
       if (fast.length && !(await this._patchPaths(docName, fast))) {
         fast.forEach(op => { if (merge.indexOf(op.path[0]) < 0) merge.push(op.path[0]); });
       }
@@ -2080,7 +2095,7 @@ function SelfDiagView({currentUser,progressRows,setProgressRows,leaderCompetenci
 }
 
 // ── 타인평가 뷰 (req 5 포함) ──────────────────────────────────────────────────
-function PeerEvalView({currentUser,assignments,progressRows,setProgressRows,leaderCompetencies,memberCompetencies,scores,setScores,essayAnswers,setEssayAnswers,showToast}) {
+function PeerEvalView({currentUser,assignments,progressRows,setProgressRows,leaderCompetencies,memberCompetencies,scores,setScores,essayAnswers,setEssayAnswers,showToast,viewOnly}) {
   const [selectedId,setSelectedId] = useState("");
   const [search,setSearch] = useState("");
   const [comment,setComment] = useState("");
@@ -2276,7 +2291,7 @@ function PeerEvalView({currentUser,assignments,progressRows,setProgressRows,lead
         </div>
       </aside>
       {/* 메인 폼 */}
-      <div className="flex-1 overflow-y-auto bg-slate-800/60 p-6">
+      <div className="flex-1 overflow-y-auto bg-slate-800/60 p-6"><fieldset disabled={viewOnly} className="contents">
         {sel?(
           <EvalForm targetEmpNo={sel.targetEmpNo} stage={sel.stage} evaluatorEmpNo={currentUser.empNo}
             competencies={competencies} scores={scores} setScores={setScores}
@@ -2292,7 +2307,7 @@ function PeerEvalView({currentUser,assignments,progressRows,setProgressRows,lead
             </div>
           </div>
         )}
-      </div>
+      </fieldset></div>
     </div>
   );
 }
@@ -2924,7 +2939,7 @@ function UnsavedModal({tabLabel, onStay, onLeave}) {
 
 // ── 관리자 뷰 ──────────────────────────────────────────────────────────────────
 // ── 성장평가 관리 패널 (별도 컴포넌트) ──────────────────────────────────────
-function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGrowthSelections,activeTargets,showToast}) {
+function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGrowthSelections,activeTargets,showToast,stopIfClosed}) {
   const [newTitle,setNewTitle] = useState("");
   const addOpt = () => {
     if(!newTitle.trim()){showToast("항목명을 입력하세요.");return;}
@@ -2992,7 +3007,7 @@ function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGr
                   <td className="px-3 py-2 text-center whitespace-nowrap">
                     <button
                       disabled={!gs.optionId&&!gs.status&&!gs.selfDiagStatus}
-                      onClick={()=>{if(window.confirm(`${t.name}의 성장평가 설정을 초기화하시겠습니까?\n(선택 항목, 서술, 상태, 점수가 모두 삭제됩니다.)`)){setGrowthSelections(prev=>{const n={...prev};delete n[t.empNo];return n;});showToast(`${t.name}의 성장평가가 초기화되었습니다.`);}}}
+                      onClick={()=>{if(stopIfClosed()) return;if(window.confirm(`${t.name}의 성장평가 설정을 초기화하시겠습니까?\n(선택 항목, 서술, 상태, 점수가 모두 삭제됩니다.)`)){setGrowthSelections(prev=>{const n={...prev};delete n[t.empNo];return n;});showToast(`${t.name}의 성장평가가 초기화되었습니다.`);}}}
                       className="text-xs px-2 py-1 rounded-lg bg-red-900/30 text-red-400 hover:bg-red-900/60 hover:text-red-300 disabled:opacity-30 disabled:cursor-not-allowed transition">
                       초기화
                     </button>
@@ -3076,8 +3091,15 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
     setKpiStructDirty(false);
     showToast("KPI 구성 설정이 저장되었습니다.");
   };
+  // 마감된 시즌에서는 제출한 평가를 되돌리지 않는다 (직원이 다시 입력할 수 없어 결과에서 빠지기만 한다)
+  const stopIfClosed = () => {
+    const closed = seasons.some(s=>s.id===currentSeasonId&&s.status==="마감");
+    if (closed) showToast("⚠ 마감된 시즌입니다. 시즌 관리에서 마감을 '해제'한 뒤에 할 수 있습니다.");
+    return closed;
+  };
   // 예전 방식·기준과 다른 KPI를 '반려(재작성 요청)'로 되돌린다. 작성 내용(KPI 항목)은 그대로 두고 상태만 바꾼다.
   const requestKpiRewrite=(t)=>{
+    if (stopIfClosed()) return;
     setConfirmModal({
       message:`${t.name}의 KPI를 '반려(재작성 요청)' 상태로 되돌리시겠습니까?\n\n· 작성한 KPI 내용은 지워지지 않습니다.\n· 본인이 새 KPI 구성에 맞게 고쳐서 다시 제출해야 하고, 컨펌도 처음부터 다시 진행됩니다.`,
       onConfirm:()=>{
@@ -3245,11 +3267,12 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
     const resultRows = [];
     const h2header = ["피평가자사번","피평가자","부서","직위","평가단계","평가자","유형"];
     const allCompsForCsv = (t) => compsFor(t,data);
-    // 헤더: 역량명들 + 총점 + 종합의견
-    const sampleTarget = activeTargets[0];
-    const sampleComps = sampleTarget?allCompsForCsv(sampleTarget):[];
-    const compHeaders = sampleComps.map(c=>c.type==="essay"?`[서술형]${c.question?.slice(0,15)||c.title}`:c.title);
-    const h2 = [...h2header,...compHeaders,"총점","종합의견"];
+    // 헤더: 역량명들 + 총점 + 종합의견. 리더와 구성원은 역량이 다르므로 모든 사람의 역량을 모아 하나에 한 열씩 만들고, 해당 없는 칸은 비운다
+    const csvName = c => c.type==="essay"?`[서술형]${c.question?.slice(0,15)||c.title}`:c.title;
+    const csvKey = c => c.title+"|"+csvName(c);
+    const csvCols = new Map(activeTargets.flatMap(t=>allCompsForCsv(t).map(c=>[csvKey(c),csvName(c)])));
+    const toCols = (comps,vals) => { const m = new Map(comps.map((c,i)=>[csvKey(c),vals[i]])); return [...csvCols.keys()].map(k=>m.has(k)?m.get(k):""); };
+    const h2 = [...h2header,...csvCols.values(),"총점","종합의견"];
     activeTargets.forEach(t=>{
       const comps = allCompsForCsv(t);
       ALL_STAGES_RESULT.forEach(stage=>{
@@ -3258,12 +3281,12 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
         const evaluators = stage==="본인진단"?[t.empNo]:(stageRow.completedBy||[]);
         // 그룹평균 행
         const avgRow = [t.empNo,t.name,t.dept,t.title,stage,"【그룹평균】","평균"];
-        let avgTotal = 0; let avgOk = true;
+        let avgTotal = 0; let avgOk = true; const avgs = [];
         comps.forEach(comp=>{
           if(comp.type==="essay"){
             const vals=evaluators.map(ev=>scores[SK(t.empNo,stage,ev,comp.title,"essay")]).filter(v=>v!=null);
             const avg=vals.length?+(vals.reduce((a,b)=>a+b,0)/vals.length).toFixed(1):null;
-            avgRow.push(avg!=null?avg:"-");
+            avgs.push(avg!=null?avg:"-");
             if(avg!=null)avgTotal+=avg; else avgOk=false;
           } else {
             const sums=evaluators.map(ev=>{
@@ -3271,31 +3294,31 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
               return vs.length===(comp.questions||[]).length?vs.reduce((a,b)=>a+b,0):null;
             }).filter(v=>v!==null);
             const avg=sums.length?+(sums.reduce((a,b)=>a+b,0)/sums.length).toFixed(1):null;
-            avgRow.push(avg!=null?avg:"-");
+            avgs.push(avg!=null?avg:"-");
             if(avg!=null)avgTotal+=avg; else avgOk=false;
           }
         });
-        avgRow.push(avgOk?+avgTotal.toFixed(1):"-","");
+        avgRow.push(...toCols(comps,avgs),avgOk?+avgTotal.toFixed(1):"-","");
         resultRows.push(avgRow);
         // 개별 평가자 행
         evaluators.forEach(evNo=>{
           const person=getPerson(evNo);
           const row=[t.empNo,t.name,t.dept,t.title,stage,person.name,"개별"];
-          let total=0; let ok=true;
+          let total=0; let ok=true; const vals=[];
           comps.forEach(comp=>{
             if(comp.type==="essay"){
               const sc=scores[SK(t.empNo,stage,evNo,comp.title,"essay")];
-              row.push(sc!=null?sc:"-");
+              vals.push(sc!=null?sc:"-");
               if(sc!=null)total+=sc; else ok=false;
             } else {
               const vs=(comp.questions||[]).map((_,qi)=>scores[SK(t.empNo,stage,evNo,comp.title,qi)]).filter(v=>v!=null);
               const sum=vs.length===(comp.questions||[]).length?vs.reduce((a,b)=>a+b,0):null;
-              row.push(sum!=null?sum:"-");
+              vals.push(sum!=null?sum:"-");
               if(sum!=null)total+=sum; else ok=false;
             }
           });
           const comment=(stageRow.comments||{})[evNo]||stageRow.comment||"";
-          row.push(ok?total:"-",comment);
+          row.push(...toCols(comps,vals),ok?total:"-",comment);
           resultRows.push(row);
         });
         resultRows.push([]); // 빈줄
@@ -3531,6 +3554,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                                           return (
                                             <button key={evNo}
                                               onClick={()=>{
+                                                if (stopIfClosed()) return;
                                                 setConfirmModal({
                                                   message:`${r.target.name}에 대한 ${evName}의 업적평가를 해제하시겠습니까?\n해제 시 해당 평가자는 다시 평가할 수 있게 됩니다.`,
                                                   onConfirm:()=>{
@@ -3731,7 +3755,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                 {/* 업적 평가 결과 */}
                 {achAdminTab==="growthAdmin"&&(
                   <GrowthAdminPanel growthOptions={growthOptions} setGrowthOptions={setGrowthOptions}
-                    growthSelections={growthSelections} setGrowthSelections={setGrowthSelections} activeTargets={activeTargets} showToast={showToast}/>
+                    growthSelections={growthSelections} setGrowthSelections={setGrowthSelections} activeTargets={activeTargets} showToast={showToast} stopIfClosed={stopIfClosed}/>
                 )}
                 {achAdminTab==="kpiStructure"&&(()=>{
                   const sum=kpiStructDraft.reduce((a,g)=>a+(Number(g.points)||0),0);
@@ -3945,6 +3969,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                                 return (
                                   <button key={evNo}
                                     onClick={()=>{
+                                      if (stopIfClosed()) return;
                                       setConfirmModal({
                                         message:`${r.target.name}에 대한 ${evName}의 평가를 해제하시겠습니까?\n해제 시 해당 평가자는 다시 평가할 수 있게 됩니다.`,
                                         onConfirm:()=>{
@@ -4322,12 +4347,12 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                   {cs.status==="진행중"&&(
                     <div className="mt-4">
                       <Btn onClick={()=>{
-                        if(!window.confirm(`"${cs.name}"을 마감하시겠습니까?
-마감 후에는 수정이 불가합니다.`)) return;
+                        if(!window.confirm(`"${cs.name}"을 마감하시겠습니까?\n\n· 직원은 내용을 볼 수만 있고, KPI와 평가를 입력하거나 제출할 수 없습니다.\n· 다시 입력받으려면 시즌 목록에서 '해제'를 누르면 됩니다.`)) return;
                         closeSeason(cs.id);
                       }} className="border-red-700/50 text-red-600 hover:bg-red-50">🔒 현재 시즌 마감</Btn>
                     </div>
                   )}
+                  {cs.status==="마감"&&<p className="mt-3 text-xs text-amber-400">🔒 직원은 내용을 볼 수만 있고 입력하거나 제출할 수 없습니다. 다시 입력받으려면 아래 시즌 목록에서 '해제'를, 다음 평가를 시작하려면 '새 시즌 시작'을 누르세요.</p>}
                 </div>
               );})()}
             </div>
@@ -5285,7 +5310,7 @@ function AchSelfDiagView({currentUser,kpiItems,achScores,setAchScores,kpiSelfTex
 }
 
 // ── 업적 평가자 뷰 (KPI 컨펌 + 업적 평가) ─────────────────────────────────────
-function AchPeerEvalView({currentUser,activeTargets,kpiItems,kpiApproval,setKpiApproval,kpiChain,achScores,setAchScores,achProgress,setAchProgress,achAssignments,showToast,kpiSelfText,growthOptions,growthSelections,setGrowthSelections,kpiStructure}) {
+function AchPeerEvalView({currentUser,activeTargets,kpiItems,kpiApproval,setKpiApproval,kpiChain,achScores,setAchScores,achProgress,setAchProgress,achAssignments,showToast,kpiSelfText,growthOptions,growthSelections,setGrowthSelections,kpiStructure,viewOnly}) {
   const [subTab,setSubTab]=useState("kpiConfirm");
   const [selectedId,setSelectedId]=useState("");
   const [comment,setComment]=useState("");
@@ -5470,7 +5495,7 @@ function AchPeerEvalView({currentUser,activeTargets,kpiItems,kpiApproval,setKpiA
           </div>
         </aside>
         {/* 메인 */}
-        <div className="flex-1 overflow-y-auto bg-slate-800/60 p-6">
+        <div className="flex-1 overflow-y-auto bg-slate-800/60 p-6"><fieldset disabled={viewOnly} className="contents">
           {isLocked?(
             <div className="flex items-center justify-center h-full text-center text-slate-400">
               <div><div className="text-4xl mb-3">⏳</div><p className="text-sm">{sel?.blockReason}<br/>이전 단계가 완료되면 자동으로 권한이 열립니다.</p></div>
@@ -5716,7 +5741,7 @@ function AchPeerEvalView({currentUser,activeTargets,kpiItems,kpiApproval,setKpiA
               <div><div className="text-4xl mb-3">📋</div><p className="text-sm">좌측에서 평가 대상을 선택하세요.</p></div>
             </div>
           )}
-        </div>
+        </fieldset></div>
       </div>
     </div>
   );
@@ -5757,6 +5782,7 @@ function App() {
   const [currentSeasonId,setCurrentSeasonId] = useState("2026-중간");
   const [seasonArchive,setSeasonArchive] = useState({});
   const [adminViewSeasonId,setAdminViewSeasonId] = useState("2026-중간");
+  const [outdated,setOutdated] = useState(""); // 화면을 열어 둔 사이 시즌이 마감되거나 바뀌어 저장하지 못했을 때의 안내문
 
   // 모듈 레벨 _people 동기화
   useEffect(()=>{ _people = allPeople; },[allPeople]);
@@ -5864,13 +5890,30 @@ function App() {
     };
   },[assignments,achAssignments]);
 
+  // 직원이 입력한 평가 내용은 저장하기 직전에 서버의 시즌 상태를 확인한다. 화면을 열어 둔 사이 시즌이 마감되거나 바뀌었으면 저장하지 않는다.
+  // 관리자는 확인하지 않는다 (시즌 마감·시작·해제가 평가 내용을 직접 바꾼다)
+  useEffect(()=>{
+    if (!currentUser) return;   // 로그아웃한 뒤에 남은 저장은 방금 쓰던 사람 기준으로 처리한다
+    window.FS.guard = currentUser.role==="admin" ? null : async docName => {
+      if (!["scores","progress","essays","kpi","growth"].includes(docName)) return;
+      const now = await window.FS.peek("settings",["hr_seasons","hr_current_season_id"]);
+      const id = now.hr_current_season_id||currentSeasonId;
+      let closed = false;
+      try { closed = JSON.parse(now.hr_seasons).some(s=>s.id===id&&s.status==="마감"); } catch(e) {}   // 시즌을 한 번도 저장한 적이 없으면 처음 시즌이 진행 중이다
+      if (closed||id!==currentSeasonId) throw Object.assign(new Error("평가 시즌이 마감되었거나 다른 시즌으로 바뀌어, 방금 입력한 내용은 저장되지 않았습니다.\n필요한 내용은 복사해 두고 새로고침(F5)해 주세요."),{refused:true});
+    };
+  },[currentUser,currentSeasonId]);
+  useEffect(()=>{ if (outdated&&!currentUser) window.location.reload(); },[outdated,currentUser]);   // 로그아웃하면 지금 시즌을 다시 불러온다
+
   // 저장 실패 알림 + 아직 저장 안 된 변경이 있으면 창 닫기 전에 경고
   useEffect(()=>{
+    let told = false;
     const onSave = e => {
       const d = (e&&e.detail)||{};
       if (d.type==="error") setToast("⚠️ 저장이 지연되고 있습니다. 인터넷 연결을 확인해 주세요. (자동으로 계속 다시 시도 중)");
       else if (d.type==="set-error") setToast("⚠️ 설정 저장에 실패했습니다. 잠시 후 다시 저장해 주세요.");
       else if (d.type==="recovered") { setToast("✅ 밀려 있던 변경 사항이 저장되었습니다."); setTimeout(()=>setToast(""),3000); }
+      else if (d.type==="refused"&&!told) { told = true; setToast(""); window.alert(d.msg); setOutdated(d.msg); }   // 한 번 제출하면 문서 여러 개가 거부되므로 처음 한 번만 알린다
     };
     const onBeforeUnload = e => { if (window.FS.hasUnsaved()) { window.FS.flush(); e.preventDefault(); e.returnValue = ""; } };
     const onHidden = () => { if (document.visibilityState==="hidden") window.FS.flush(); };
@@ -6036,16 +6079,34 @@ function App() {
     set(v);
     if (key) try{localStorage.setItem(key,JSON.stringify(v));}catch(e){}
   });
-  // 진행 중인 시즌을 삭제하면 이전 시즌으로 돌아가지만 평가 내용은 비어 있다. 이때 설정은 삭제한 시즌의 것이다
-  const noScores = !Object.keys(scores).length&&!Object.keys(achScores).length;
-  // 현재 시즌을 떠날 때(새 시즌 시작·다른 시즌 해제): 설정을 보관하기 전에 마감해 둔 시즌이면 설정만 채운다. 평가 내용은 마감할 때 보관한 그대로 둔다
-  const fillSettingsOfCurrent = () => {
-    const cur = seasonArchive[currentSeasonId];
-    if (!cur||cur.weights||noScores) return;
-    const next = {...seasonArchive,[currentSeasonId]:{...settingsToKeep(),...cur}};
-    setSeasonArchive(next);
-    try{localStorage.setItem("hr_season_archive",JSON.stringify(next));}catch(e){}
+  // 시즌마다 새로 시작하는 평가 내용
+  const evalData = {progressRows,scores,essayAnswers,kpiItems,kpiApproval,kpiSelfText,achScores,achProgress,growthSelections};
+  // 지금 평가 내용이 보관 자료 a를 모두 담고 있는지. 진행 중인 시즌을 삭제하면 이전 시즌으로 돌아가지만 평가 내용은 비어 있고 설정은 삭제한 시즌의 것이다
+  const nowHasAll = a => {
+    const inputs = ["scores","essayAnswers","kpiItems","kpiSelfText","achScores","growthSelections"];
+    return inputs.some(f=>Object.keys(evalData[f]).length)&&inputs.every(f=>Object.keys(a[f]||{}).every(k=>k in evalData[f]));
   };
+  // 현재 시즌을 떠날 때(새 시즌 시작·다른 시즌 해제) 남길 보관 자료. 평가 내용과 공헌도는 지금 것으로 맞춰 마감한 뒤에 들어온 입력도 남기고, 설정은 마감할 때 것을 두고 없는 것만 채운다
+  const archiveOnLeave = () => {
+    const cur = seasonArchive[currentSeasonId]||{};
+    if (!nowHasAll(cur)) return seasonArchive;
+    const next = {assignments,...settingsToKeep(),...cur,...evalData,contributions};
+    return window.FS._eq(cur,next) ? seasonArchive : {...seasonArchive,[currentSeasonId]:next};
+  };
+  // 시즌 목록·현재 시즌·보관 자료를 한 번에 저장한다. 저장하지 못하면 화면도 바꾸지 않는다 (보관되지 않았는데 평가 내용이 비워지는 일이 없게)
+  const saveSeasons = async (list,currentId,archive) => {
+    const data = {hr_seasons:JSON.stringify(list),hr_current_season_id:currentId};
+    if (archive!==seasonArchive) data.hr_season_archive = JSON.stringify(archive);
+    if (!(await window.FS.set("settings",data))) {
+      window.alert("서버에 저장하지 못해 실행하지 않았습니다.\n잠시 후 다시 시도해 주세요.");
+      return false;
+    }
+    setSeasons(list);
+    setCurrentSeasonId(currentId);
+    setSeasonArchive(archive);
+    return true;
+  };
+  const withStatus = (id,status) => seasons.map(s=>s.id===id?{...s,status}:s);
   const reopenSeason = async (seasonId) => {
     const isOther = seasonId!==currentSeasonId, archived = seasonArchive[seasonId];
     const nameOf = id => seasons.find(s=>s.id===id)?.name||id;
@@ -6055,14 +6116,15 @@ function App() {
       return;
     }
     if (isOther&&!archived) { window.alert("이 시즌은 보관된 평가 자료가 없어 해제할 수 없습니다."); return; }   // 그대로 해제하면 지금 시즌의 평가 내용이 이 시즌 것으로 남는다
-    if (!window.confirm(`"${nameOf(seasonId)}" 마감을 해제하시겠습니까?`+(isOther?`\n\n· 직원 화면도 모두 이 시즌으로 바뀝니다.\n· 그 뒤에 퇴사했거나 직위가 바뀐 사람은 지금 정보로 계산됩니다.`
+    if (!window.confirm(`"${nameOf(seasonId)}" 마감을 해제하시겠습니까?\n\n· 직원이 다시 입력하고 제출할 수 있습니다. (화면을 열어 둔 직원은 새로고침해야 합니다)`+(isOther?`\n· 직원 화면도 모두 이 시즌으로 바뀝니다.\n· 그 뒤에 퇴사했거나 직위가 바뀐 사람은 지금 정보로 계산됩니다.`
       +(!archived.weights?`\n· 마감할 때 가중치가 보관되지 않은 시즌입니다. 해제한 뒤 가중치를 확인해 주세요.`:"")
       +`\n· 다 고친 뒤 이 시즌을 마감하고 "${nameOf(currentSeasonId)}"을(를) 해제하면 원래 시즌으로 돌아갑니다.`:""))) return;
     if (!(await ensureFreshForSeasonOp())) return;
-    if (isOther) fillSettingsOfCurrent();
-    // 아카이브에서 데이터 복원
-    if (archived) {
-      if (archived.weights&&(isOther||noScores)) restoreSettings(archived);   // 같은 시즌을 바로 해제할 때는 지금 설정이 이 시즌 것이므로 그대로 둔다
+    // 같은 시즌을 바로 해제할 때는 지금 평가 내용과 설정이 이 시즌 것이므로 그대로 둔다. 다른 시즌이거나 지금 내용이 비어 있을 때만 보관 자료로 되살린다
+    const restore = archived&&(isOther||!nowHasAll(archived));
+    if (!(await saveSeasons(withStatus(seasonId,"진행중"),seasonId,isOther?archiveOnLeave():seasonArchive))) return;
+    if (restore) {
+      if (archived.weights) restoreSettings(archived);
       setAssignments(archived.assignments||initAssignments());
       setProgressRows(archived.progressRows||initProgress());
       setScores(archived.scores||{});
@@ -6077,43 +6139,22 @@ function App() {
         localStorage.setItem("hr_assignments", JSON.stringify(archived.assignments||[]));
       } catch(e){}
     }
-    // 시즌 상태 복원
-    setSeasons(prev=>{
-      const next=prev.map(s=>s.id===seasonId?{...s,status:"진행중"}:s);
-      try{localStorage.setItem("hr_seasons",JSON.stringify(next));}catch(e){}
-      return next;
-    });
-    setCurrentSeasonId(seasonId);
     setAdminViewSeasonId(seasonId);
-    try{localStorage.setItem("hr_current_season_id",seasonId);}catch(e){}
     showToast("시즌 마감이 해제되었습니다.");
   };
   const closeSeason = async (seasonId) => {
     if (!(await ensureFreshForSeasonOp())) return;
-    const archived = {assignments,progressRows,scores,essayAnswers,
-      kpiItems,kpiApproval,kpiSelfText,achScores,achProgress,growthSelections,...settingsToKeep()};
-    setSeasonArchive(prev=>{
-      const next={...prev,[seasonId]:archived};
-      try{localStorage.setItem("hr_season_archive",JSON.stringify(next));}catch(e){}
-      return next;
-    });
-    setSeasons(prev=>{
-      const next=prev.map(s=>s.id===seasonId?{...s,status:"마감"}:s);
-      try{localStorage.setItem("hr_seasons",JSON.stringify(next));}catch(e){}
-      return next;
-    });
+    const archived = {assignments,...evalData,...settingsToKeep()};
+    if (!(await saveSeasons(withStatus(seasonId,"마감"),currentSeasonId,{...seasonArchive,[seasonId]:archived}))) return;
     showToast("시즌이 마감되었습니다.");
   };
   // carryOverFromSeasonId를 넘기면 그 시즌(보통 방금 마감한 시즌)의 KPI 항목·성장평가 항목을
   // "내용만" 새 시즌으로 복사한다. 승인상태·점수·완료여부는 항상 새로 시작한다.
   const startNewSeason = async (year,period,carryOverFromSeasonId) => {
     if (!(await ensureFreshForSeasonOp())) return false;
-    fillSettingsOfCurrent();
-    const ns = makeSeason(year,period);
-    setSeasons(prev=>{const next=[...prev,ns];try{localStorage.setItem("hr_seasons",JSON.stringify(next));}catch(e){}return next;});
-    setCurrentSeasonId(ns.id);
+    const ns = makeSeason(year,period), archive = archiveOnLeave();
+    if (!(await saveSeasons([...seasons,ns],ns.id,archive))) return false;
     setAdminViewSeasonId(ns.id);
-    try{localStorage.setItem("hr_current_season_id",ns.id);}catch(e){}
     setAssignments(initAssignments());
     setProgressRows(initProgress());
     setScores({});
@@ -6123,7 +6164,7 @@ function App() {
     setAchScores({});
     setAchProgress(initAchievementProgress());
 
-    const src = carryOverFromSeasonId ? seasonArchive[carryOverFromSeasonId] : null;
+    const src = carryOverFromSeasonId ? archive[carryOverFromSeasonId] : null;
     if(src){
       const carriedKpiItems={};
       Object.keys(src.kpiItems||{}).forEach(empNo=>{
@@ -6165,6 +6206,8 @@ function App() {
     showToast("비밀번호가 변경되었습니다.");
   };
 
+  // 직원 화면을 보기만 되게 한다: 마감된 시즌이거나, 열어 둔 사이 시즌이 마감·변경된 화면
+  const viewOnly = !!outdated||seasons.some(s=>s.id===currentSeasonId&&s.status==="마감");
   const showSelfDiagTab = currentUser&&currentUser.role==="evaluator"&&!NO_SELF_DIAG.has(currentUser.empNo)&&activeTargets.some(t=>t.empNo===currentUser.empNo);
 
   if (!currentUser) return <><Toast message={toast} onClose={()=>setToast("")}/><LoginScreen users={users} activePeople={activePeople} onEvaluatorLogin={onEvaluatorLogin} onAdminLogin={onAdminLogin} seasonName={seasons.find(s=>s.id===currentSeasonId)?.name}/></>;
@@ -6222,6 +6265,11 @@ function App() {
           </div>
         </div>
       </header>
+      {currentUser.role==="evaluator"&&viewOnly&&(
+        <div className="shrink-0 border-b border-amber-700/50 bg-amber-900/30 px-6 py-2.5 text-sm font-medium text-amber-300">
+          {outdated?`⚠ ${outdated}`:"🔒 마감된 시즌입니다. 내용을 볼 수만 있고, 고치거나 제출할 수 없습니다."}
+        </div>
+      )}
 
       {currentUser.role==="admin"
         ? <AdminView assignments={assignments} setAssignments={setAssignments} progressRows={progressFull} setProgressRows={editProgress}
@@ -6255,17 +6303,17 @@ function App() {
               // 피평가자 탭 (본인이 피평가자인 경우)
               if(evalTab==="selfDiag"&&showSelfDiagTab){
                 if(!kpiConfirmed){
-                  return <KpiSetupView currentUser={currentUser} kpiItems={kpiItems} setKpiItems={setKpiItems}
+                  return <fieldset disabled={viewOnly} className="contents"><KpiSetupView currentUser={currentUser} kpiItems={kpiItems} setKpiItems={setKpiItems}
                     kpiApproval={kpiApprovalView} setKpiApproval={setKpiApproval} kpiChain={kpiChain} showToast={showToast}
                     growthOptions={growthOptions} growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
-                    kpiStructure={kpiStructure}/>;
+                    kpiStructure={kpiStructure}/></fieldset>;
                 }
-                return <AchSelfDiagView currentUser={currentUser} kpiItems={kpiItems}
+                return <fieldset disabled={viewOnly} className="contents"><AchSelfDiagView currentUser={currentUser} kpiItems={kpiItems}
                   achScores={achScores} setAchScores={setAchScores} kpiSelfText={kpiSelfText} setKpiSelfText={setKpiSelfText}
                   achProgress={achProgressFull} setAchProgress={editAchProgress} showToast={showToast}
                   growthOptions={growthOptions} growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
             kpiStructure={kpiStructure}
-            contributions={contributions} setContributions={setContributions}/>;
+            contributions={contributions} setContributions={setContributions}/></fieldset>;
               }
               // 타인평가 탭
               return <AchPeerEvalView currentUser={currentUser} activeTargets={activeTargets} kpiItems={kpiItems}
@@ -6273,16 +6321,16 @@ function App() {
                 achScores={achScores} setAchScores={setAchScores} achProgress={achProgressFull} setAchProgress={editAchProgress}
                 achAssignments={achAssignments} showToast={showToast} kpiSelfText={kpiSelfText}
                 growthOptions={growthOptions} growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
-            kpiStructure={kpiStructure}
+            kpiStructure={kpiStructure} viewOnly={viewOnly}
             contributions={contributions} setContributions={setContributions}/>;
             })()
           : evalTab==="selfDiag"&&showSelfDiagTab
-          ? <SelfDiagView currentUser={currentUser} progressRows={progressFull} setProgressRows={editProgress}
+          ? <fieldset disabled={viewOnly} className="contents"><SelfDiagView currentUser={currentUser} progressRows={progressFull} setProgressRows={editProgress}
               leaderCompetencies={leaderCompetencies} memberCompetencies={memberCompetencies}
-              scores={scores} setScores={setScores} essayAnswers={essayAnswers} setEssayAnswers={setEssayAnswers} showToast={showToast}/>
+              scores={scores} setScores={setScores} essayAnswers={essayAnswers} setEssayAnswers={setEssayAnswers} showToast={showToast}/></fieldset>
           : <PeerEvalView currentUser={currentUser} assignments={assignments} progressRows={progressFull} setProgressRows={editProgress}
               leaderCompetencies={leaderCompetencies} memberCompetencies={memberCompetencies}
-              scores={scores} setScores={setScores} essayAnswers={essayAnswers} setEssayAnswers={setEssayAnswers} showToast={showToast}/>
+              scores={scores} setScores={setScores} essayAnswers={essayAnswers} setEssayAnswers={setEssayAnswers} showToast={showToast} viewOnly={viewOnly}/>
       }
     </div>
   );
