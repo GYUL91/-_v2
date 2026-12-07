@@ -460,6 +460,8 @@ const LEADER_TITLES = new Set(["본부장","팀장"]);
 function getComps(title, leaderComps, memberComps) {
   return LEADER_TITLES.has(title) ? leaderComps : memberComps;
 }
+// 결과 계산용: 지난 시즌 조회에서 그때 쓴 문항이 정해져 있으면(t.comps) 그것을, 아니면 직위로 고른다
+const compsFor = (t,d) => t.comps||getComps(t.title,d.leaderCompetencies,d.memberCompetencies);
 
 const teamLeadByDept = {
   "공무팀":"a017","운항ㆍ해무팀":"a095","운항팀":"a095","해무팀":"a095",
@@ -881,12 +883,12 @@ const SCORE_KINDS = {
   comp: {label:"역량",self:"본인진단",stages:STAGES},
 };
 // 업적(ach) 또는 역량(comp) 하나의 산출 내역.  d 에 필요한 값
-//   공통 activeTargets / 업적 achScores·achProgress·achAssignments·kpiItems·achWeights / 역량 scores·progressRows·assignments·leaderCompetencies·memberCompetencies·weights
+//   공통 activeTargets (지난 시즌이면 그때 임직원 people 도) / 업적 achScores·achProgress·achAssignments·kpiItems·achWeights / 역량 scores·progressRows·assignments·leaderCompetencies·memberCompetencies·weights
 function buildKindScores(kind,d) {
   const {label,self,stages} = SCORE_KINDS[kind];
   const isAch = kind==="ach", ratings = [], asg = isAch?d.achAssignments:d.assignments;
   const people = d.activeTargets.map(t=>{
-    const items = isAch ? (d.kpiItems[t.empNo]||[]) : getComps(t.title,d.leaderCompetencies,d.memberCompetencies);
+    const items = isAch ? (d.kpiItems[t.empNo]||[]) : compsFor(t,d);
     const max = isAch ? getAchMax(items) : getCompMax(items);
     const wts = isAch ? ((d.achWeights||{})[t.empNo]||ACH_WEIGHTS_DEFAULT) : getPersonWeights(d.weights||{},t.empNo);
     const sts = [self,...stages].map(stage=>{
@@ -923,13 +925,33 @@ function buildKindScores(kind,d) {
       .map(s=>s.stage+(s.evs.length?"(일부)":s.lost.length?"(점수 누락)":s.noEv?"(평가자 없음)":""));
   });
   addRanks(people,p=>p.adjPct,"rank");
-  return {kind,label,self,stageNames:stages,...bias,people,byEmp:Object.fromEntries(people.map(p=>[p.empNo,p]))};
+  const who = no => (d.people||[]).find(p=>p.empNo===no)||getPerson(no);   // 지난 시즌이면 그때 직위로 보여준다
+  return {kind,label,self,stageNames:stages,...bias,people,who,byEmp:Object.fromEntries(people.map(p=>[p.empNo,p]))};
 }
 // 순위: 같은 점수는 같은 순위(엑셀 RANK 와 동일), 점수가 없으면 null
 function addRanks(list,val,key) {
   list.forEach(p=>{ const v=val(p); p[key]=v==null?null:1+list.filter(q=>val(q)!=null&&val(q)>v).length; });
 }
 const byRank = (a,b) => (a.rank??9999)-(b.rank??9999);
+
+// 지난 시즌 역량 결과에 쓸 자료. a = 마감할 때 보관한 자료, now = 지금 자료
+// 직원·가중치·문항도 보관한 값으로 계산하므로, 지금 설정을 바꿔도 지난 점수는 변하지 않는다.
+// 그 값을 보관하기 전에 마감한 시즌은 지금 설정으로 계산한다. 이때 직위가 바뀐 사람은 남아 있는 점수를 보고 그때 쓴 문항을 고른다.
+function pastCompData(a,now) {
+  const leaderCompetencies = a.leaderCompetencies||now.leaderCompetencies, memberCompetencies = a.memberCompetencies||now.memberCompetencies;
+  const scores = a.scores||{};
+  let activeTargets = (a.people||[]).filter(p=>p.empStatus==="재직"&&p.empNo.startsWith("a"));
+  if (!a.people) {
+    const onlyIn = (x,y) => x.map(c=>c.title).filter(n=>!y.some(c=>c.title===n));   // 한쪽 문항에만 있는 역량 이름
+    const sets = [[leaderCompetencies,onlyIn(leaderCompetencies,memberCompetencies)],[memberCompetencies,onlyIn(memberCompetencies,leaderCompetencies)]];
+    const used = new Set(Object.keys(scores).map(k=>{ const s=k.split("|"); return s[0]+"|"+s[3]; }));   // 점수 키에서 사번과 역량 이름
+    activeTargets = now.activeTargets.map(t=>{
+      const hit = sets.filter(([,names])=>names.some(n=>used.has(t.empNo+"|"+n)));
+      return hit.length===1 ? {...t,comps:hit[0][0]} : t;
+    });
+  }
+  return {people:a.people,activeTargets,progressRows:a.progressRows||[],assignments:a.assignments||[],scores,leaderCompetencies,memberCompetencies,weights:a.weights||now.weights};
+}
 
 // 최종: 업적·역량 환산점수 × 반영비율 + 성장 + 공헌.  d 에 finalWeights·growthSelections·contributions 추가
 function buildScoreModel(d) {
@@ -1073,7 +1095,7 @@ function buildScoreWorkbook(m,info) {
   ].filter(Boolean),all.length,4);
   const rowOf = {};
   all.forEach(({K,r},i)=>{
-    const n = R0+i, e = K.evs[r.ev], a = k=>s.at(k,n), tg = getPerson(r.target), same = `${s.own("kind")},${a("kind")}`, mine = `${same},${s.own("eNo")},${a("eNo")}`;
+    const n = R0+i, e = K.evs[r.ev], a = k=>s.at(k,n), tg = K.who(r.target), same = `${s.own("kind")},${a("kind")}`, mine = `${same},${s.own("eNo")},${a("eNo")}`;
     rowOf[K.kind+"|"+r.target+"|"+r.stage+"|"+r.ev] = n;
     [["no",i+1],["kind",K.label],["tNo",r.target],["tg",tg.name],["tt",tg.title],["stage",r.stage],["eNo",r.ev],["ev",getPerson(r.ev).name],["max",r.max],["raw",r.raw]]
       .forEach(([k,v])=>s.put(n,k,v,C({c:k==="no"?undefined:/No$/.test(k)?SUB:IN,b:k==="raw"?1:undefined})));
@@ -1099,7 +1121,7 @@ function buildScoreWorkbook(m,info) {
       .map(([k,t,w])=>({k:K.kind+k,t,w,g:`${K.label}평가 (${K.mixed?"100점 기준":`${K.fullScore??"-"}점 만점`})`,bg:K.kind}))),
   ],evNos.length+1,3);
   ["eNo","ev","tt"].forEach(k=>e.put(R0,k,k==="ev"?"전체":"-",C({b:1,bg:BG.key})));
-  evNos.forEach((ev,i)=>{ e.put(R0+1+i,"eNo",ev,C({c:SUB})); e.put(R0+1+i,"ev",getPerson(ev).name,C({b:1})); e.put(R0+1+i,"tt",getPerson(ev).title,C()); });
+  evNos.forEach((ev,i)=>{ e.put(R0+1+i,"eNo",ev,C({c:SUB})); e.put(R0+1+i,"ev",getPerson(ev).name,C({b:1})); e.put(R0+1+i,"tt",kinds[0].who(ev).title,C()); });
   kinds.forEach(K=>{
     const key = (k,r)=>e.at(K.kind+k,r), q = `"${K.label}"`, [n0,m0,s0] = ["n","m","s"].map(k=>e.abs(K.kind+k,R0)), top = (k,v,st,f)=>e.put(R0,K.kind+k,v,C({b:1,bg:BG.key,...st}),f);
     top("n",K.ov.n,{nf:"0"},`COUNTIFS(${s.rng("kind")},${q})`);
@@ -2382,7 +2404,7 @@ function ScoreBreakdown({K,p}) {   // K: buildKindScores 결과, p: K.byEmp[사�
                 <td className={`${num} text-slate-400`}>{none?"—":"0.00"}</td>
               </tr>
             ):s.evs.map((e,i)=>{
-              const st = e.r&&K.evs[e.ev], who = getPerson(e.ev);
+              const st = e.r&&K.evs[e.ev], who = K.who(e.ev);
               return (
                 <tr key={s.stage+e.ev} className={s.w>0?"":"opacity-60"}>
                   {i===0&&stageCell(s,s.evs.length)}
@@ -2430,16 +2452,16 @@ function downloadScoreXlsx(m,{title,file,season}) {
 }
 
 // ── 평가 결과 컴포넌트 ──────────────────────────────────────────────────────────
-function EvaluationResults({activeTargets,progressRows,assignments,leaderCompetencies,memberCompetencies,scores,selectedResultTarget,setSelectedResultTarget,weights}) {
+function EvaluationResults({people,activeTargets,progressRows,assignments,leaderCompetencies,memberCompetencies,scores,selectedResultTarget,setSelectedResultTarget,weights}) {
   const [stageFilter,setStageFilter] = useState("all");
-  const model = React.useMemo(()=>buildKindScores("comp",{activeTargets,scores,progressRows,assignments,leaderCompetencies,memberCompetencies,weights}),
-    [activeTargets,scores,progressRows,assignments,leaderCompetencies,memberCompetencies,weights]);
+  const model = React.useMemo(()=>buildKindScores("comp",{people,activeTargets,scores,progressRows,assignments,leaderCompetencies,memberCompetencies,weights}),
+    [people,activeTargets,scores,progressRows,assignments,leaderCompetencies,memberCompetencies,weights]);
   const [showRanking,setShowRanking] = useState(!selectedResultTarget);
   const ALL_STAGES_R = ["본인진단",...STAGES];
   const ALL_FILTER_OPTIONS = ["all",...ALL_STAGES_R,"종합결과"];
 
   const selTarget = activeTargets.find(t=>t.empNo===selectedResultTarget)||activeTargets[0];
-  const comps = selTarget ? getComps(selTarget.title,leaderCompetencies,memberCompetencies) : [];
+  const comps = selTarget ? compsFor(selTarget,{leaderCompetencies,memberCompetencies}) : [];
   const objComps = comps.filter(c=>c.type!=="essay");
   const essayComps = comps.filter(c=>c.type==="essay");
 
@@ -2710,7 +2732,7 @@ function EvaluationResults({activeTargets,progressRows,assignments,leaderCompete
                       </div>
                       <div className="p-5 space-y-3">
                         {allComments.map(({st,evNo,comment},i)=>{
-                          const person=getPerson(evNo);
+                          const person=model.who(evNo);
                           return (
                             <div key={i} className="rounded-xl bg-slate-900/40 p-4">
                               <div className="flex items-center gap-2 mb-2">
@@ -2849,7 +2871,7 @@ function EvaluationResults({activeTargets,progressRows,assignments,leaderCompete
                         {evaluators.map(ev=>{
                           const comment = stage==="본인진단"?stageRow.comment||"":(stageRow.comments||{})[ev]||"";
                           if(!comment) return null;
-                          const person=getPerson(ev);
+                          const person=model.who(ev);
                           return (
                             <div key={ev} className="rounded-xl bg-slate-900/40 p-3">
                               <div className="flex items-center gap-1.5 mb-1">
@@ -2988,14 +3010,17 @@ function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGr
 
 function AdminView({assignments,setAssignments,progressRows,setProgressRows,
   leaderCompetencies,setLeaderCompetencies,memberCompetencies,setMemberCompetencies,
-  scores,showToast,allPeople,activePeople,activeTargets,updateEmpStatus,addEmployee,resetPassword,
+  scores,showToast,allPeople,activePeople,activeTargets,updateEmployees,addEmployee,resetPassword,
   weights,setWeights,seasons,currentSeasonId,adminViewSeasonId,setAdminViewSeasonId,seasonArchive,closeSeason,startNewSeason,reopenSeason,deleteSeason,exportSettings,importSettings,
-  evalType,kpiChain,setKpiChain,kpiApproval,kpiItems,achProgress,setAchProgress,achScores,achWeights,setAchWeights,
+  evalType,setEvalType,kpiChain,setKpiChain,kpiApproval,kpiItems,achProgress,setAchProgress,achScores,achWeights,setAchWeights,
   achAssignments,setAchAssignments,finalWeights,setFinalWeights,essayAnswers,
   growthOptions,setGrowthOptions,growthSelections,setGrowthSelections,
   kpiStructure,setKpiStructure,setKpiApproval,contributions,setContributions}) {
 
-  const [tab,setTab] = useState("employees");
+  // '공통'과 '역량평가'가 보던 탭을 따로 기억한다 (하나로 같이 쓰면 다른 쪽에 없는 탭이 골라져 빈 화면이 나온다)
+  const [tabs,setTabs] = useState({"공통":"employees","역량":"dashboard"});
+  const tab = tabs[evalType==="역량"?"역량":"공통"];
+  const setTab = to => setTabs(p=>({...p,[["dashboard","matching","settings","results"].includes(to)?"역량":"공통"]:to}));
   const [search,setSearch] = useState("");
   const [empTab,setEmpTab] = useState("list");
   const [empSearch,setEmpSearch] = useState("");
@@ -3022,8 +3047,11 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
   useEffect(()=>{ if(!settingsLeaderDirty) setDraftLeaderComp(leaderCompetencies); },[leaderCompetencies]);
   useEffect(()=>{ if(!settingsMemberDirty) setDraftMemberComp(memberCompetencies); },[memberCompetencies]); // includes _group:"leader"|"member"
 
-  const [draftPeople,setDraftPeople] = useState(allPeople);
-  const [employeesDirty,setEmployeesDirty] = useState(false);
+  // 전체 임직원에서 고쳤지만 아직 저장하지 않은 칸만 들고 있는다 {사번:{dept,title,empStatus}} (목록을 통째로 복사해 두면 안 고친 칸까지 예전 값으로 저장될 수 있다)
+  const [empEdits,setEmpEdits] = useState({});
+  const draftPeople = allPeople.map(p=>empEdits[p.empNo]?{...p,...empEdits[p.empNo]}:p);
+  const editEmp = (empNo,patch) => setEmpEdits(prev=>({...prev,[empNo]:{...prev[empNo],...patch}}));
+  const employeesDirty = Object.keys(empEdits).length>0;
   const [employeesSaveStatus,setEmployeesSaveStatus] = useState("idle");
 
   // 미저장 경고 모달 상태
@@ -3080,16 +3108,27 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
   const [carryOverKpi,setCarryOverKpi] = useState(true);
   const [draftWeights,setDraftWeights] = useState(weights);
   const [weightsDirty,setWeightsDirty] = useState(false);
+  useEffect(()=>{ if(!matchingDirty) setDraftWeights(weights); },[weights]);
+  useEffect(()=>{ if(!achWDirty) setDraftAchWeights(achWeights); },[achWeights]);
+  // 시즌이 바뀌면 앞 시즌에서 저장하지 않고 둔 편집은 버린다 (남겨 두면 바뀐 시즌의 설정을 앞 시즌 값으로 덮어쓸 수 있다)
+  useEffect(()=>{
+    setDraftAssignments(assignments); setDraftWeights(weights); setMatchingDirty(false);
+    setDraftLeaderComp(leaderCompetencies); setSettingsLeaderDirty(false);
+    setDraftMemberComp(memberCompetencies); setSettingsMemberDirty(false);
+    setDraftAchWeights(achWeights); setAchWDirty(false);
+  },[currentSeasonId]);
   const getDPW = (empNo) => draftWeights[empNo] !== undefined ? draftWeights[empNo] : {...WEIGHTS_DEFAULT};
   const updateDPW = (empNo,stage,val) => {
     setDraftWeights(prev=>({...prev,[empNo]:{...getDPW(empNo),[stage]:Number(val)}}));
     setMatchingDirty(true);
   };
   const getPersonWeightSum = (empNo) => Object.values(getDPW(empNo)).reduce((a,b)=>a+Number(b),0);
-  // 조회용 데이터 (과거 시즌이면 아카이브, 현재면 현재)
-  const viewData = adminViewSeasonId===currentSeasonId ? {assignments,progressRows,scores} : (seasonArchive[adminViewSeasonId]||{assignments,progressRows,scores});
-  // 역량 결과 화면과 산식 엑셀이 같은 데이터를 쓴다 (지난 시즌을 조회 중이면 그 시즌 보관 데이터)
-  const compResultData = {activeTargets,progressRows:viewData.progressRows||progressRows,assignments:viewData.assignments||assignments,scores:viewData.scores||scores,leaderCompetencies,memberCompetencies,weights};
+  // 역량 결과 화면·산식 엑셀·CSV가 같은 자료를 쓴다. 지난 시즌을 조회 중이면 그 시즌에 보관한 자료 (보관 자료가 없으면 빈 결과. 현재 시즌 자료를 대신 보여주지 않는다)
+  const compNow = {activeTargets,progressRows,assignments,scores,leaderCompetencies,memberCompetencies,weights};
+  const isPastView = adminViewSeasonId!==currentSeasonId, viewArchive = seasonArchive[adminViewSeasonId];
+  const isEmpty = o => !Object.keys(o||{}).length;
+  const fromArchive = isPastView||(isEmpty(scores)&&!!viewArchive&&!isEmpty(viewArchive.scores));   // 뒤: 새 시즌을 삭제해 이전 시즌으로 돌아온 상태 (평가 내용은 보관 자료에만 있다)
+  const compResultData = fromArchive ? pastCompData(viewArchive||{},compNow) : compNow;
   const seasonNameOf = id => seasons.find(s=>s.id===id)?.name||"";
   const isDirtyTab = t => (t==="matching"&&matchingDirty)||(t==="settings"&&(settingsLeaderDirty||settingsMemberDirty))||(t==="employees"&&employeesDirty)||(t==="season"&&false);
 
@@ -3106,7 +3145,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
     // 미저장 draft 되돌리기
     if (from==="matching") { setDraftAssignments(assignments); setMatchingDirty(false); }
     if (from==="settings") { setDraftLeaderComp(leaderCompetencies); setDraftMemberComp(memberCompetencies); setSettingsLeaderDirty(false); setSettingsMemberDirty(false); }
-    if (from==="employees") { setDraftPeople(allPeople); setEmployeesDirty(false); }
+    if (from==="employees") setEmpEdits({});
     doChangeTab(to);
   };
 
@@ -3154,44 +3193,58 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
     setTimeout(()=>setSettingsMemberSaveStatus("idle"),2500);
   };
   const saveEmployees = () => {
-    setEmployeesSaveStatus("saving");
-    draftPeople.forEach(dp => {
-      const orig = allPeople.find(p=>p.empNo===dp.empNo);
-      if (orig&&orig.empStatus!==dp.empStatus) updateEmpStatus(dp.empNo,dp.empStatus);
+    const changes = {};   // 실제로 달라진 칸만 {사번:{dept,title,empStatus}}
+    allPeople.forEach(p=>{
+      const c = {};
+      Object.entries(empEdits[p.empNo]||{}).forEach(([k,v])=>{ if(k==="dept") v=v.trim(); if(v!==p[k]) c[k]=v; });
+      if (Object.keys(c).length) changes[p.empNo]=c;
     });
-    setEmployeesDirty(false);
-    setEmployeesSaveStatus("saved");
-    showToast("임직원 상태가 저장되었습니다.");
-    setTimeout(()=>setEmployeesSaveStatus("idle"),2500);
+    const changed = allPeople.filter(p=>changes[p.empNo]), noDept = changed.find(p=>changes[p.empNo].dept==="");
+    if (noDept) { showToast(`⚠ ${noDept.name}의 부서가 비어 있어 저장하지 않았습니다.`); return; }
+    const save = () => {
+      updateEmployees(changes);
+      setEmpEdits({});
+      setEmployeesSaveStatus("saved");
+      showToast("임직원 정보가 저장되었습니다.");
+      setTimeout(()=>setEmployeesSaveStatus("idle"),2500);
+    };
+    // 리더(본부장·팀장)와 구성원은 역량 문항이 다르다. 직위가 그 사이를 넘어가면 지금 집계되는 평가가 결과에서 빠지므로, 그런 평가가 있는 사람은 먼저 확인받는다
+    const counted = p => progressRows.some(r=>r.targetEmpNo===p.empNo&&(r.completedBy||[]).some(ev=>getCompRawTotal(scores,p.empNo,r.stage,ev,getComps(p.title,leaderCompetencies,memberCompetencies))!==null));
+    const moved = changed.filter(p=>{ const to=changes[p.empNo].title; return to&&LEADER_TITLES.has(to)!==LEADER_TITLES.has(p.title)&&counted(p); });
+    if (!moved.length) { save(); return; }
+    setConfirmModal({onConfirm:save,
+      message:`이미 역량평가를 한 사람의 직위가 바뀝니다.\n${moved.map(p=>`· ${p.name}: ${p.title} → ${changes[p.empNo].title}`).join("\n")}\n\n본부장·팀장과 그 외 직위는 역량평가 문항이 다릅니다. 저장하면 지금까지 한 평가가 결과에서 빠지고, 진행현황에서 평가를 해제해 새 문항으로 다시 평가해야 합니다.\n점수는 지워지지 않으며, 직위를 되돌리면 다시 나옵니다.\n\n지금 결과를 그대로 두려면 취소하고 새 시즌을 시작한 뒤에 바꿔 주세요. 그래도 저장하시겠습니까?`});
   };
 
-  // ── allRows: 재직자만 필터 (req 1) ──
-  const activeEmpNos = new Set(activePeople.map(p=>p.empNo));
-  // 진행현황은 실제 저장된 assignments 기준
-  const allRows = progressRows
-    .filter(r => activeEmpNos.has(r.targetEmpNo))
+  // ── 역량 진행 행: 재직자만 (req 1). 실제 저장된 assignments 기준 ──
+  const rowsOf = ({activeTargets,progressRows,assignments}) => progressRows
+    .filter(r=>activeTargets.some(t=>t.empNo===r.targetEmpNo))
     .map(r=>({
-      ...r, target:getPerson(r.targetEmpNo),
+      ...r, target:activeTargets.find(t=>t.empNo===r.targetEmpNo),
       evaluatorNos: r.stage==="본인진단"?[r.targetEmpNo]:getEvaluators(assignments,r.targetEmpNo,r.stage),
       status: getEffectiveStatus(assignments,progressRows,r),
       unlocked: r.stage==="본인진단"?true:isUnlocked(assignments,progressRows,r.targetEmpNo,r.stage),
     }));
+  const allRows = rowsOf(compNow);
   const completed = allRows.filter(r=>r.status==="완료").length;
   const active = allRows.filter(r=>r.status==="대기중"||r.status==="작성중").length;
   const locked = allRows.filter(r=>r.status==="권한대기").length;
   const skipped = allRows.filter(r=>r.status==="해당없음").length;
 
   const downloadCsv = () => {
+    // '역량 결과'에서 받으면 조회 중인 시즌 자료로, 나머지 탭에서 받으면 현재 시즌 자료로 만든다
+    const inResults = tab==="results", data = inResults?compResultData:compNow, {activeTargets,progressRows,scores} = data;
+    const seasonName = seasonNameOf(inResults?adminViewSeasonId:currentSeasonId)||"메가라인 인사평가";
     // ── 시트1: 진행현황 ──
     const h1 = ["피평가자사번","피평가자","부서","직위","평가단계","평가자","상태","진행률","완료평가자"];
-    const d1 = allRows.map(r=>[r.target.empNo,r.target.name,r.target.dept,r.target.title,r.stage,
+    const d1 = rowsOf(data).map(r=>[r.target.empNo,r.target.name,r.target.dept,r.target.title,r.stage,
       r.evaluatorNos.map(n=>getPerson(n).name).join(" / ")||"없음",r.status,r.progress+"%",
       (r.completedBy||[]).map(n=>getPerson(n).name).join(" / ")]);
     // ── 시트2: 평가결과 상세 ──
     const ALL_STAGES_RESULT = ["본인진단",...STAGES];
     const resultRows = [];
     const h2header = ["피평가자사번","피평가자","부서","직위","평가단계","평가자","유형"];
-    const allCompsForCsv = (t) => getComps(t.title,leaderCompetencies,memberCompetencies);
+    const allCompsForCsv = (t) => compsFor(t,data);
     // 헤더: 역량명들 + 총점 + 종합의견
     const sampleTarget = activeTargets[0];
     const sampleComps = sampleTarget?allCompsForCsv(sampleTarget):[];
@@ -3255,7 +3308,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
     const csv = allData.map(row=>Array.isArray(row)?row.join(","):"").join("\n");
     const blob=new Blob(["\uFEFF"+csv],{type:"text/csv;charset=utf-8;"});
     const url=URL.createObjectURL(blob); const a=document.createElement("a");
-    a.href=url; a.download="2026년_메가라인_역량평가_결과.csv";
+    a.href=url; a.download=`${seasonName.replace("인사평가","역량평가").replace(/ /g,"_")}_결과.csv`;
     document.body.appendChild(a); a.click(); document.body.removeChild(a); URL.revokeObjectURL(url);
     showToast("CSV 파일을 다운로드했습니다.");
   };
@@ -4129,7 +4182,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                 <div className="mb-4 flex items-center justify-between flex-wrap gap-3">
                   <div>
                     <h2 className="text-lg font-bold">전체 임직원</h2>
-                    <p className="mt-0.5 text-xs text-slate-500">부서·직위·재직상태 변경 후 <strong>전체 저장</strong>을 눌러야 반영됩니다. 비밀번호 초기화는 즉시 적용됩니다.</p>
+                    <p className="mt-0.5 text-xs text-slate-500">부서·직위·재직상태 변경 후 <strong>전체 저장</strong>을 눌러야 반영됩니다. 비밀번호 초기화는 즉시 적용됩니다.<br/>부서를 바꿔도 평가자와 KPI 컨펌자는 그대로입니다. 필요하면 평가자 매칭과 KPI 컨펌체인에서 바꿔 주세요.</p>
                     {employeesDirty&&<p className="mt-1 text-xs text-amber-600 font-medium">● 미저장 변경사항이 있습니다.</p>}
                   </div>
                   <div className="flex items-center gap-2">
@@ -4139,7 +4192,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                         className="h-9 w-48 rounded-xl border border-slate-600 pl-9 pr-3 text-sm focus:outline-none focus:border-indigo-500"/>
                     </div>
                     <Btn primary onClick={saveEmployees} className={employeesSaveStatus==="saved"?"!bg-green-700 !border-green-700":""}>
-                      {employeesSaveStatus==="saving"?"저장 중...":employeesSaveStatus==="saved"?"✓ 저장됨":"💾 전체 저장"}
+                      {employeesSaveStatus==="saved"?"✓ 저장됨":"💾 전체 저장"}
                     </Btn>
                   </div>
                 </div>
@@ -4154,17 +4207,11 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                           <td className="px-4 py-3 font-mono text-xs text-slate-600">{p.empNo}</td>
                           <td className="px-4 py-3 font-medium">{p.name}</td>
                           <td className="px-4 py-2">
-                            <input value={p.dept} onChange={e=>{
-                              setDraftPeople(prev=>prev.map(d=>d.empNo===p.empNo?{...d,dept:e.target.value}:d));
-                              setEmployeesDirty(true);
-                            }} className="h-7 w-full rounded-lg border border-slate-600 px-2 text-xs focus:outline-none focus:border-indigo-500 bg-slate-800"/>
+                            <input value={p.dept} onChange={e=>editEmp(p.empNo,{dept:e.target.value})} className="h-7 w-full rounded-lg border border-slate-600 px-2 text-xs focus:outline-none focus:border-indigo-500 bg-slate-800"/>
                           </td>
                           <td className="px-4 py-2">
-                            <select value={p.title} onChange={e=>{
-                              setDraftPeople(prev=>prev.map(d=>d.empNo===p.empNo?{...d,title:e.target.value}:d));
-                              setEmployeesDirty(true);
-                            }} className="h-7 w-full rounded-lg border border-slate-600 px-2 text-xs focus:outline-none focus:border-indigo-500 bg-slate-800 cursor-pointer">
-                              {["본부장","팀장","매니저","전무이사","상무이사"].map(t=><option key={t} value={t}>{t}</option>)}
+                            <select value={p.title} onChange={e=>editEmp(p.empNo,{title:e.target.value})} className="h-7 w-full rounded-lg border border-slate-600 px-2 text-xs focus:outline-none focus:border-indigo-500 bg-slate-800 cursor-pointer">
+                              {[...new Set(["본부장","팀장","매니저","전무이사","상무이사",...allPeople.map(d=>d.title)])].map(t=><option key={t} value={t}>{t}</option>)}
                             </select>
                           </td>
                           <td className="px-4 py-3">
@@ -4174,11 +4221,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                           </td>
                           <td className="px-4 py-2">
                             <select value={p.empStatus}
-                              onChange={e=>{
-                                const val=e.target.value;
-                                setDraftPeople(prev=>prev.map(d=>d.empNo===p.empNo?{...d,empStatus:val}:d));
-                                setEmployeesDirty(true);
-                              }}
+                              onChange={e=>editEmp(p.empNo,{empStatus:e.target.value})}
                               className={`h-7 rounded-lg border px-2 text-xs font-medium focus:outline-none cursor-pointer
                                 ${p.empStatus==="재직"?"border-green-700/50 bg-green-50 text-green-700":"border-slate-600 bg-slate-900/40 text-slate-500"}`}>
                               <option value="재직">✅ 재직</option>
@@ -4243,10 +4286,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                     if (!newEmp.empNo||!newEmp.name||!newEmp.dept||!newEmp.title){showToast("모든 항목을 입력해주세요.");return;}
                     if (!/^[ae]\d+$/.test(newEmp.empNo)){showToast("사번 형식이 올바르지 않습니다. (예: a102, e004)");return;}
                     const ok = addEmployee(newEmp);
-                    if (ok) {
-                      setDraftPeople(prev=>[...prev,{...newEmp,empStatus:"재직"}]);
-                      setNewEmp({empNo:"",name:"",dept:"",title:""});
-                    }
+                    if (ok) setNewEmp({empNo:"",name:"",dept:"",title:""});
                   }}>✓ 임직원 추가</Btn>
                 </div>
               </div>
@@ -4371,7 +4411,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                             }`}>{s.status}</span>
                           </td>
                           <td className="px-4 py-3.5 text-center">
-                            <button onClick={()=>{setAdminViewSeasonId(s.id);showToast(`"${s.name}" 조회 중`);tryChangeTab("results");}}
+                            <button onClick={()=>{setAdminViewSeasonId(s.id);showToast(`"${s.name}" 조회 중`);tryChangeTab("results");setEvalType("역량");}}
                               className={`h-8 px-3 rounded-xl text-xs font-medium transition ${
                                 isViewing
                                   ?"border border-slate-600 text-slate-300 hover:bg-slate-700"
@@ -4382,7 +4422,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                           </td>
                           <td className="px-4 py-3.5 text-center">
                             {s.status==="마감"
-                              ? <button onClick={()=>{if(!window.confirm(`"${s.name}" 마감을 해제하시겠습니까?`))return;reopenSeason(s.id);}}
+                              ? <button onClick={()=>reopenSeason(s.id)}
                                   className="h-8 px-3 rounded-xl border border-amber-200 bg-amber-50 text-xs font-medium text-amber-700 hover:bg-amber-100">
                                   🔓 해제
                                 </button>
@@ -4415,11 +4455,13 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
         {/* ── 평가 결과 ── */}
         {evalType==="역량"&&tab==="results"&&(
           <div className="flex flex-col h-full overflow-hidden">
-            {adminViewSeasonId!==currentSeasonId&&(
+            {fromArchive&&(
               <div className="bg-amber-50 border-b border-amber-200 px-6 py-2 text-xs text-amber-800 flex items-center gap-2 shrink-0">
                 <span className="font-semibold">📂 조회 모드:</span>
-                <span>{seasons.find(s=>s.id===adminViewSeasonId)?.name||adminViewSeasonId}</span>
-                <button onClick={()=>setAdminViewSeasonId(currentSeasonId)} className="ml-auto underline">현재 시즌으로 돌아가기</button>
+                <span>{seasonNameOf(adminViewSeasonId)||adminViewSeasonId}</span>
+                {!viewArchive&&<span>· 이 시즌은 보관된 평가 자료가 없습니다.</span>}
+                {viewArchive&&!viewArchive.weights&&<span>· 마감할 때 가중치가 보관되지 않아 지금 가중치로 계산했습니다. 마감 때 점수와 다를 수 있습니다.</span>}
+                {isPastView&&<button onClick={()=>setAdminViewSeasonId(currentSeasonId)} className="ml-auto underline">현재 시즌으로 돌아가기</button>}
               </div>
             )}
             <EvaluationResults {...compResultData} selectedResultTarget={selectedResultTarget} setSelectedResultTarget={setSelectedResultTarget}/>
@@ -5857,11 +5899,8 @@ function App() {
     setUsers(prev=>prev.map(u=>u.empNo===empNo?{...u,password:"1111",mustChangePassword:true}:u));
     showToast(`${getPerson(empNo).name}의 비밀번호가 1111로 초기화되었습니다.`);
   };
-  // 임직원 상태 변경
-  const updateEmpStatus = (empNo, status) => {
-    setAllPeople(prev=>prev.map(p=>p.empNo===empNo?{...p,empStatus:status}:p));
-    showToast(`${getPerson(empNo).name} 상태가 ${status}로 변경되었습니다.`);
-  };
+  // 임직원 부서·직위·재직상태 변경. changes = {사번:{바뀐 칸}}
+  const updateEmployees = changes => setAllPeople(prev=>prev.map(p=>changes[p.empNo]?{...p,...changes[p.empNo]}:p));
 
   // 신규 임직원 추가
   const addEmployee = (emp) => {
@@ -5927,7 +5966,7 @@ function App() {
   // 내 변경을 모두 저장하고 그 사이 다른 사람이 저장한 내용이 있으면 실행하지 않고 새로고침을 안내한다.
   const ensureFreshForSeasonOp = async () => {
     try {
-      if (await window.FS.isStale(["scores","progress","essays","kpi","growth"])) {
+      if (await window.FS.isStale(["scores","progress","essays","kpi","growth","people","contributions"])) {
         window.alert("다른 사용자가 저장한 최신 내용이 있습니다.\n최신 데이터를 반영하려면 새로고침(F5) 후 다시 실행해 주세요.\n(이번 작업은 실행하지 않았습니다.)");
         return false;
       }
@@ -5979,11 +6018,51 @@ function App() {
     if(adminViewSeasonId===seasonId) setAdminViewSeasonId(currentSeasonId);
     showToast("시즌이 삭제되었습니다.");
   };
+  // 시즌마다 따로 보관하는 설정 [보관 이름, 저장 키, 지금 값, 바꾸는 함수]. 공헌도는 자동저장되므로 저장 키가 없다
+  const seasonSettings = [
+    ["weights","hr_weights",weights,setWeights],
+    ["leaderCompetencies","hr_leader_comp",leaderCompetencies,setLeaderCompetencies],
+    ["memberCompetencies","hr_member_comp",memberCompetencies,setMemberCompetencies],
+    ["achAssignments","hr_ach_assignments",achAssignments,setAchAssignments],
+    ["achWeights","hr_ach_weights",achWeights,setAchWeights],
+    ["finalWeights","hr_final_weights",finalWeights,setFinalWeights],
+    ["contributions",null,contributions,setContributions],
+  ];
+  // 결과를 나중에 똑같이 다시 계산하는 데 필요한 값. 평가 내용과 함께 보관한다 (새 시즌에서 바꾸거나 초기화해도 지난 점수가 변하지 않게)
+  const settingsToKeep = () => ({people:allPeople,...Object.fromEntries(seasonSettings.map(([name,,now])=>[name,now]))});
+  const restoreSettings = a => seasonSettings.forEach(([name,key,now,set])=>{
+    const v = a[name];
+    if (v===undefined||JSON.stringify(v)===JSON.stringify(now)) return;
+    set(v);
+    if (key) try{localStorage.setItem(key,JSON.stringify(v));}catch(e){}
+  });
+  // 진행 중인 시즌을 삭제하면 이전 시즌으로 돌아가지만 평가 내용은 비어 있다. 이때 설정은 삭제한 시즌의 것이다
+  const noScores = !Object.keys(scores).length&&!Object.keys(achScores).length;
+  // 현재 시즌을 떠날 때(새 시즌 시작·다른 시즌 해제): 설정을 보관하기 전에 마감해 둔 시즌이면 설정만 채운다. 평가 내용은 마감할 때 보관한 그대로 둔다
+  const fillSettingsOfCurrent = () => {
+    const cur = seasonArchive[currentSeasonId];
+    if (!cur||cur.weights||noScores) return;
+    const next = {...seasonArchive,[currentSeasonId]:{...settingsToKeep(),...cur}};
+    setSeasonArchive(next);
+    try{localStorage.setItem("hr_season_archive",JSON.stringify(next));}catch(e){}
+  };
   const reopenSeason = async (seasonId) => {
+    const isOther = seasonId!==currentSeasonId, archived = seasonArchive[seasonId];
+    const nameOf = id => seasons.find(s=>s.id===id)?.name||id;
+    // 해제하면 지금 평가 내용이 그 시즌의 보관 자료로 바뀐다. 진행 중인 다른 시즌은 아직 보관되지 않아 내용이 사라지므로 막는다
+    if (isOther&&seasons.some(s=>s.id===currentSeasonId&&s.status!=="마감")) {
+      window.alert(`진행 중인 시즌이 있어 해제할 수 없습니다.\n(진행 중: ${nameOf(currentSeasonId)})\n\n해제하면 진행 중인 시즌에 입력한 KPI와 평가가 사라집니다.\n\n· 지난 시즌 결과만 보려면 '결과 조회'를 눌러 주세요.\n· 꼭 해제해야 하면 먼저 '현재 시즌 마감'을 눌러 지금 내용을 보관해 주세요.`);
+      return;
+    }
+    if (isOther&&!archived) { window.alert("이 시즌은 보관된 평가 자료가 없어 해제할 수 없습니다."); return; }   // 그대로 해제하면 지금 시즌의 평가 내용이 이 시즌 것으로 남는다
+    if (!window.confirm(`"${nameOf(seasonId)}" 마감을 해제하시겠습니까?`+(isOther?`\n\n· 직원 화면도 모두 이 시즌으로 바뀝니다.\n· 그 뒤에 퇴사했거나 직위가 바뀐 사람은 지금 정보로 계산됩니다.`
+      +(!archived.weights?`\n· 마감할 때 가중치가 보관되지 않은 시즌입니다. 해제한 뒤 가중치를 확인해 주세요.`:"")
+      +`\n· 다 고친 뒤 이 시즌을 마감하고 "${nameOf(currentSeasonId)}"을(를) 해제하면 원래 시즌으로 돌아갑니다.`:""))) return;
     if (!(await ensureFreshForSeasonOp())) return;
+    if (isOther) fillSettingsOfCurrent();
     // 아카이브에서 데이터 복원
-    const archived = seasonArchive[seasonId];
     if (archived) {
+      if (archived.weights&&(isOther||noScores)) restoreSettings(archived);   // 같은 시즌을 바로 해제할 때는 지금 설정이 이 시즌 것이므로 그대로 둔다
       setAssignments(archived.assignments||initAssignments());
       setProgressRows(archived.progressRows||initProgress());
       setScores(archived.scores||{});
@@ -6012,7 +6091,7 @@ function App() {
   const closeSeason = async (seasonId) => {
     if (!(await ensureFreshForSeasonOp())) return;
     const archived = {assignments,progressRows,scores,essayAnswers,
-      kpiItems,kpiApproval,kpiSelfText,achScores,achProgress,growthSelections};
+      kpiItems,kpiApproval,kpiSelfText,achScores,achProgress,growthSelections,...settingsToKeep()};
     setSeasonArchive(prev=>{
       const next={...prev,[seasonId]:archived};
       try{localStorage.setItem("hr_season_archive",JSON.stringify(next));}catch(e){}
@@ -6029,6 +6108,7 @@ function App() {
   // "내용만" 새 시즌으로 복사한다. 승인상태·점수·완료여부는 항상 새로 시작한다.
   const startNewSeason = async (year,period,carryOverFromSeasonId) => {
     if (!(await ensureFreshForSeasonOp())) return false;
+    fillSettingsOfCurrent();
     const ns = makeSeason(year,period);
     setSeasons(prev=>{const next=[...prev,ns];try{localStorage.setItem("hr_seasons",JSON.stringify(next));}catch(e){}return next;});
     setCurrentSeasonId(ns.id);
@@ -6060,6 +6140,7 @@ function App() {
       setKpiItems({});
       setGrowthSelections({});
     }
+    setWeights({});   // 아래에서 저장된 값을 지우므로 화면도 같게 (그대로 두면 새로고침한 뒤에야 기본값으로 바뀐다)
     try{localStorage.removeItem("hr_assignments");localStorage.removeItem("hr_weights");}catch(e){}
     return true;
   };
@@ -6067,7 +6148,8 @@ function App() {
   const logout = () => { setCurrentUser(null); showToast("로그아웃되었습니다."); };
 
   const onEvaluatorLogin = user => {
-    setCurrentUser({...user,role:"evaluator"});
+    const {name,dept,title} = allPeople.find(p=>p.empNo===user.empNo)||user;   // 부서·직위는 임직원 관리에서 고친 값을 쓴다 (계정 정보에는 처음 등록한 값이 남아 있다)
+    setCurrentUser({...user,name,dept,title,role:"evaluator"});
     setEvalType("업적");
     setEvalTab(NO_SELF_DIAG.has(user.empNo)?"peerEval":"selfDiag");
     showToast(`${user.name}님으로 로그인되었습니다.`);
@@ -6148,14 +6230,14 @@ function App() {
             scores={scores}
             showToast={showToast}
             allPeople={allPeople} activePeople={activePeople} activeTargets={activeTargets}
-            updateEmpStatus={updateEmpStatus} addEmployee={addEmployee} resetPassword={resetPassword}
+            updateEmployees={updateEmployees} addEmployee={addEmployee} resetPassword={resetPassword}
             weights={weights} setWeights={setWeights}
             seasons={seasons} currentSeasonId={currentSeasonId}
             adminViewSeasonId={adminViewSeasonId} setAdminViewSeasonId={setAdminViewSeasonId}
             seasonArchive={seasonArchive}
             closeSeason={closeSeason} startNewSeason={startNewSeason} reopenSeason={reopenSeason} deleteSeason={deleteSeason}
             exportSettings={exportSettings} importSettings={importSettings}
-            evalType={evalType} kpiChain={kpiChain} setKpiChain={setKpiChain}
+            evalType={evalType} setEvalType={setEvalType} kpiChain={kpiChain} setKpiChain={setKpiChain}
             kpiApproval={kpiApprovalView} kpiItems={kpiItems} achProgress={achProgressFull} setAchProgress={editAchProgress}
             achScores={achScores} achWeights={achWeights} setAchWeights={setAchWeights}
             achAssignments={achAssignments} setAchAssignments={setAchAssignments}
