@@ -411,7 +411,7 @@
   </script>
 
   <script type="text/babel" data-presets="react">
-const {useState,useEffect}=React;
+const {useState,useEffect,useMemo}=React;
 
 // ── 회사 CI 로고 ──────────────────────────────────────────────────────────────
 const LOGO = "data:image/jpeg;base64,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";
@@ -522,14 +522,39 @@ function initAssignments() {
   });
 }
 
-// 본인진단 row 추가 (req 2)
-function initProgress() {
-  const rows = [];
-  TARGETS.forEach(t => {
-    rows.push({id:`${t.empNo}-본인진단`,targetEmpNo:t.empNo,stage:"본인진단",status:"대기중",progress:0,avg:"-",comment:"",completedBy:[]});
-    STAGES.forEach(s => rows.push({id:`${t.empNo}-${s}`,targetEmpNo:t.empNo,stage:s,status:"권한대기",progress:0,avg:"-",comment:"",completedBy:[]}));
-  });
-  return rows;
+// 피평가자 한 명의 역량 진행 행 — 아직 아무것도 하지 않은 상태 (본인진단 row 포함, req 2)
+function compRowsOf(empNo) {
+  return ["본인진단",...STAGES].map(s=>({id:`${empNo}-${s}`,targetEmpNo:empNo,stage:s,status:s==="본인진단"?"대기중":"권한대기",progress:0,avg:"-",comment:"",completedBy:[]}));
+}
+function initProgress() { return TARGETS.flatMap(t=>compRowsOf(t.empNo)); }
+
+// ── 나중에 추가한 직원 ─────────────────────────────────────────────────────────
+// '임직원 관리'에서 추가한 직원은 위 PEOPLE 에 없어서 진행 행이 저장돼 있지 않을 수 있다 (업적은 처음부터, 역량은 새 시즌을 시작한 뒤).
+// 그런 직원에게는 기본 행을 채워 보여주고, 누가 실제로 바꾼 행만 저장한다.
+// → 화면을 여는 것만으로는 아무것도 저장되지 않고, 그 사이 다른 사람이 저장한 행을 기본값으로 덮지도 않는다.
+function missingRows(rows,targets,rowsOf) {
+  const key = r=>`${r.targetEmpNo}|${r.stage}`, have = new Set(rows.map(key));
+  return targets.flatMap(t=>rowsOf(t.empNo)).filter(r=>!have.has(key(r)));
+}
+// 화면용: 빠진 행까지 채운 목록 (같은 사람의 행은 모아 둔다)
+function withMissingRows(rows,targets,rowsOf) {
+  const miss = missingRows(rows,targets,rowsOf);
+  if (!miss.length) return rows;
+  const all = [...rows,...miss], order = new Map();
+  all.forEach(r=>{ if (!order.has(r.targetEmpNo)) order.set(r.targetEmpNo,order.size); });
+  return all.sort((a,b)=>order.get(a.targetEmpNo)-order.get(b.targetEmpNo));
+}
+// 변경용: 빠진 행까지 채운 목록에 변경(fn)을 적용하고, 아무도 바꾸지 않은 기본 행은 다시 뺀다
+function editWithMissingRows(rows,targets,rowsOf,fn) {
+  const miss = missingRows(rows,targets,rowsOf);
+  return fn([...rows,...miss]).filter(r=>!miss.includes(r));
+}
+// 평가자 지정: 배정 칸이 아직 없는 직원이면 새로 만든다
+function assignEvaluators(list,stages,empNo,stage,evs) {
+  if (list.some(a=>a.targetEmpNo===empNo)) return list.map(a=>a.targetEmpNo===empNo?{...a,[stage]:evs}:a);
+  const blank = {targetEmpNo:empNo};
+  stages.forEach(s=>{ blank[s]=[]; });
+  return [...list,{...blank,[stage]:evs}];
 }
 
 // ── 헬퍼 ────────────────────────────────────────────────────────────────────
@@ -730,14 +755,11 @@ function initAchAssignments() {
     return {targetEmpNo:t.empNo,"1차평가":[first].filter(e=>e!==t.empNo),"2차평가":["e003"].filter(e=>e!==t.empNo),"3차평가":["e002"].filter(e=>e!==t.empNo)};
   });
 }
-function initAchievementProgress() {
-  const rows=[];
-  TARGETS.forEach(t=>{
-    rows.push({id:`${t.empNo}-업적-자기진단`,targetEmpNo:t.empNo,stage:"자기진단",status:"권한대기",progress:0,completedBy:[],comments:{}});
-    ACH_EVAL_STAGES.forEach(s=>{rows.push({id:`${t.empNo}-업적-${s}`,targetEmpNo:t.empNo,stage:s,status:"권한대기",progress:0,completedBy:[],comments:{},avg:"-"});});
-  });
-  return rows;
+// 피평가자 한 명의 업적 진행 행 — 아직 아무것도 하지 않은 상태
+function achRowsOf(empNo) {
+  return ["자기진단",...ACH_EVAL_STAGES].map(s=>({id:`${empNo}-업적-${s}`,targetEmpNo:empNo,stage:s,status:"권한대기",progress:0,completedBy:[],comments:{},...(s==="자기진단"?{}:{avg:"-"})}));
 }
+function initAchievementProgress() { return TARGETS.flatMap(t=>achRowsOf(t.empNo)); }
 function getAchRow(achProg,empNo,stage){return achProg.find(r=>r.targetEmpNo===empNo&&r.stage===stage);}
 function isKpiConfirmed(kpiApproval,empNo){return kpiApproval[empNo]?.status==="확정";}
 function getAchEvaluators(assignments,empNo,stage){return getEvaluators(assignments,empNo,stage);}
@@ -773,6 +795,18 @@ function getNextValidIdx(chain, empNo, curIdx) {
     if((ch[KPI_CONFIRM_STAGES[i]]||[]).filter(function(e){return e&&e!=="__NONE__";}).length>0) return i;
   }
   return KPI_CONFIRM_STAGES.length;
+}
+// 화면용 KPI 승인 상태 (저장된 값은 바꾸지 않는다)
+//  · 기록이 없는 직원(나중에 추가한 직원)은 '대기중'으로 본다
+//  · 컨펌자가 없는 단계는 건너뛴다 — 1차 컨펌자를 지정하지 않았으면 제출 직후부터 2차 컨펌자 차례
+function viewKpiApproval(kpiApproval,chain,targets){
+  const out={...kpiApproval};
+  targets.forEach(({empNo})=>{
+    const a=out[empNo]||{status:"대기중",currentStageIdx:0,history:[]};
+    const idx=["제출됨","컨펌중"].includes(a.status)?getNextValidIdx(chain,empNo,a.currentStageIdx-1):a.currentStageIdx;
+    out[empNo]=idx!==a.currentStageIdx&&idx<KPI_CONFIRM_STAGES.length?{...a,currentStageIdx:idx}:a;
+  });
+  return out;
 }
 function getKpiConfirmStageForUser(kpiApproval,kpiChain,empNo,evaluatorEmpNo){
   // 이 evaluator가 empNo의 KPI에서 현재 컨펌해야 하는 단계를 반환
@@ -3350,7 +3384,8 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                                 <td className="px-4 py-3 font-medium">{t.name}</td>
                                 <td className="px-4 py-3 text-xs text-slate-500">{t.dept}·{t.title}</td>
                                 <td className="px-4 py-3"><span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${appr.status==="확정"?"bg-green-900/40 text-green-400":appr.status==="반려"?"bg-red-900/40 text-red-400":appr.status==="대기중"?"bg-slate-700/50 text-slate-400":"bg-blue-900/40 text-blue-400"}`}>{appr.status}</span></td>
-                                <td className="px-4 py-3 text-xs text-slate-500">{appr.status==="확정"?"완료":KPI_CONFIRM_STAGES[appr.currentStageIdx]||"-"}</td>
+                                <td className="px-4 py-3 text-xs text-slate-500">{appr.status==="확정"?"완료":KPI_CONFIRM_STAGES[getNextValidIdx(kpiChain,t.empNo,appr.currentStageIdx-1)]
+                                  ||<span className="rounded-full bg-amber-900/40 px-2 py-0.5 text-[11px] font-semibold text-amber-400 whitespace-nowrap" title="'KPI 컨펌체인' 탭에서 컨펌자를 지정하고 저장해야 컨펌을 진행할 수 있습니다.">컨펌자 없음</span>}</td>
                                 <td className="px-4 py-3 text-xs">{items2.length}개</td>
                                 <td className="px-4 py-3 text-xs">{items2.reduce((a,i)=>a+(Number(i.weight)||0),0)}점</td>
                                 <td className="px-4 py-3 text-xs whitespace-nowrap">
@@ -3618,7 +3653,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                                   {ACH_EVAL_STAGES.map(stage=>(
                                     <td key={stage} className="px-4 py-2">
                                       <MultiEvaluatorSelect value={(achRow2?.[stage]||[]).filter(e=>e!==t.empNo)} excludeEmpNo={t.empNo} pool={activePeople}
-                                        onChange={next=>{const safe=next.filter(e=>e!==t.empNo);setAchAssignments(p=>p.map(a=>a.targetEmpNo===t.empNo?{...a,[stage]:safe}:a));}}/>
+                                        onChange={next=>{const safe=next.filter(e=>e!==t.empNo);setAchAssignments(p=>assignEvaluators(p,ACH_EVAL_STAGES,t.empNo,stage,safe));}}/>
                                       <div className="mt-1.5 flex items-center gap-1">
                                         <span className="text-[10px] text-slate-400 shrink-0">가중치</span>
                                         <input type="number" min={0} max={100} value={getDAW(t.empNo)[stage]??ACH_WEIGHTS_DEFAULT[stage]??0} onChange={e=>updateDAW(t.empNo,stage,e.target.value)} className="h-7 w-14 rounded-lg border border-slate-600 bg-white text-slate-900 text-center text-xs font-bold focus:outline-none"/>
@@ -3944,7 +3979,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                                 pool={activePeople}
                                 onChange={next=>{
                                   const safe = next.filter(e=>e!==t.empNo);
-                                  setDraftAssignments(p=>p.map(a=>a.targetEmpNo===t.empNo?{...a,[stage]:safe}:a));
+                                  setDraftAssignments(p=>assignEvaluators(p,STAGES,t.empNo,stage,safe));
                                   setMatchingDirty(true);
                                 }}/>
                               <div className="mt-1.5 flex items-center gap-1">
@@ -4170,7 +4205,8 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
             {empTab==="add"&&(
               <div className="rounded-2xl border border-slate-700/50 bg-slate-800 p-5 shadow-xl max-w-lg">
                 <h2 className="text-lg font-bold mb-1">입사자 추가</h2>
-                <p className="text-xs text-slate-500 mb-5">등록 후 초기 비밀번호는 <strong>1111</strong>로 자동 설정됩니다. 사번이 a로 시작하면 피평가자로 등록됩니다.</p>
+                <p className="text-xs text-slate-500">등록 후 초기 비밀번호는 <strong>1111</strong>로 자동 설정됩니다. 사번이 a로 시작하면 피평가자로 등록됩니다.</p>
+                <p className="mt-1 text-xs text-amber-400 mb-5">피평가자는 등록한 뒤 <strong>업적평가 → KPI 컨펌체인 · 평가자 매칭</strong>, <strong>역량평가 → 평가자 매칭</strong>에서 담당자를 지정하고 저장해야 평가가 진행됩니다.</p>
                 <div className="space-y-4">
                   <div className="grid grid-cols-2 gap-3">
                     <div>
@@ -5207,7 +5243,7 @@ function AchSelfDiagView({currentUser,kpiItems,achScores,setAchScores,kpiSelfTex
 }
 
 // ── 업적 평가자 뷰 (KPI 컨펌 + 업적 평가) ─────────────────────────────────────
-function AchPeerEvalView({currentUser,kpiItems,kpiApproval,setKpiApproval,kpiChain,achScores,setAchScores,achProgress,setAchProgress,achAssignments,showToast,kpiSelfText,growthOptions,growthSelections,setGrowthSelections,kpiStructure}) {
+function AchPeerEvalView({currentUser,activeTargets,kpiItems,kpiApproval,setKpiApproval,kpiChain,achScores,setAchScores,achProgress,setAchProgress,achAssignments,showToast,kpiSelfText,growthOptions,growthSelections,setGrowthSelections,kpiStructure}) {
   const [subTab,setSubTab]=useState("kpiConfirm");
   const [selectedId,setSelectedId]=useState("");
   const [comment,setComment]=useState("");
@@ -5216,8 +5252,10 @@ function AchPeerEvalView({currentUser,kpiItems,kpiApproval,setKpiApproval,kpiCha
   const [achSearch,setAchSearch]=useState("");
   const kpiGroups=getKpiGroups(kpiStructure);
 
+  // 피평가자 명단: 처음 등록된 직원 + '임직원 관리'에서 나중에 추가한 재직자
+  const targets=[...TARGETS,...activeTargets.filter(p=>!TARGETS.some(t=>t.empNo===p.empNo))];
   // 내가 KPI 컨펌 체인에 있는 모든 피평가자 (단계 무관)
-  const myKpiTargets=TARGETS.filter(t=>{
+  const myKpiTargets=targets.filter(t=>{
     const chain=kpiChain[t.empNo]||{};
     return KPI_CONFIRM_STAGES.some(s=>(chain[s]||[]).includes(currentUser.empNo));
   });
@@ -5228,7 +5266,7 @@ function AchPeerEvalView({currentUser,kpiItems,kpiApproval,setKpiApproval,kpiCha
   });
   const kpiConfirmTasks=kpiConfirmNow; // 전체 추적용으로 사용
 
-  const allAchEvalTasks=TARGETS.flatMap(t=>
+  const allAchEvalTasks=targets.flatMap(t=>
     ACH_EVAL_STAGES.filter(stage=>getAchEvaluators(achAssignments,t.empNo,stage).includes(currentUser.empNo))
     .map(stage=>{
       const row=getAchRow(achProgress,t.empNo,stage)||{completedBy:[],comments:{}};
@@ -5807,6 +5845,13 @@ function App() {
   const activePeople = allPeople.filter(p=>p.empStatus==="재직");
   const activeTargets = activePeople.filter(p=>p.empNo.startsWith("a"));
 
+  // 화면에는 나중에 추가한 직원의 빠진 행·기록까지 채운 값을 넘긴다. 자동저장은 채우지 않은 원래 값(progressRows·achProgress·kpiApproval)으로 한다.
+  const progressFull = useMemo(()=>withMissingRows(progressRows,activeTargets,compRowsOf),[progressRows,allPeople]);
+  const achProgressFull = useMemo(()=>withMissingRows(achProgress,activeTargets,achRowsOf),[achProgress,allPeople]);
+  const kpiApprovalView = useMemo(()=>viewKpiApproval(kpiApproval,kpiChain,activeTargets),[kpiApproval,kpiChain,allPeople]);
+  const editProgress = fn=>setProgressRows(prev=>editWithMissingRows(prev,activeTargets,compRowsOf,fn));
+  const editAchProgress = fn=>setAchProgress(prev=>editWithMissingRows(prev,activeTargets,achRowsOf,fn));
+
   // 비밀번호 초기화
   const resetPassword = (empNo) => {
     setUsers(prev=>prev.map(u=>u.empNo===empNo?{...u,password:"1111",mustChangePassword:true}:u));
@@ -5824,11 +5869,7 @@ function App() {
     setAllPeople(prev=>[...prev,{...emp,empStatus:"재직"}]);
     setUsers(prev=>[...prev,{...emp,password:"1111",mustChangePassword:true}]);
     if (emp.empNo.startsWith("a")) {
-      const newRows = ["본인진단",...STAGES].map(s=>({
-        id:`${emp.empNo}-${s}`,targetEmpNo:emp.empNo,stage:s,
-        status:s==="본인진단"?"대기중":"권한대기",progress:0,avg:"-",comment:"",completedBy:[]
-      }));
-      setProgressRows(prev=>[...prev,...newRows]);
+      setProgressRows(prev=>[...prev,...compRowsOf(emp.empNo)]);
       setAssignments(prev=>[...prev,{targetEmpNo:emp.empNo,"동료평가":[],"1차평가":[],"2차평가":[],"3차평가":[]}]);
     }
     showToast(`${emp.name}님이 추가되었습니다. 초기 비밀번호: 1111`);
@@ -6101,7 +6142,7 @@ function App() {
       </header>
 
       {currentUser.role==="admin"
-        ? <AdminView assignments={assignments} setAssignments={setAssignments} progressRows={progressRows} setProgressRows={setProgressRows}
+        ? <AdminView assignments={assignments} setAssignments={setAssignments} progressRows={progressFull} setProgressRows={editProgress}
             leaderCompetencies={leaderCompetencies} setLeaderCompetencies={setLeaderCompetencies}
             memberCompetencies={memberCompetencies} setMemberCompetencies={setMemberCompetencies}
             scores={scores}
@@ -6115,7 +6156,7 @@ function App() {
             closeSeason={closeSeason} startNewSeason={startNewSeason} reopenSeason={reopenSeason} deleteSeason={deleteSeason}
             exportSettings={exportSettings} importSettings={importSettings}
             evalType={evalType} kpiChain={kpiChain} setKpiChain={setKpiChain}
-            kpiApproval={kpiApproval} kpiItems={kpiItems} achProgress={achProgress} setAchProgress={setAchProgress}
+            kpiApproval={kpiApprovalView} kpiItems={kpiItems} achProgress={achProgressFull} setAchProgress={editAchProgress}
             achScores={achScores} achWeights={achWeights} setAchWeights={setAchWeights}
             achAssignments={achAssignments} setAchAssignments={setAchAssignments}
             finalWeights={finalWeights} setFinalWeights={setFinalWeights}
@@ -6133,31 +6174,31 @@ function App() {
               if(evalTab==="selfDiag"&&showSelfDiagTab){
                 if(!kpiConfirmed){
                   return <KpiSetupView currentUser={currentUser} kpiItems={kpiItems} setKpiItems={setKpiItems}
-                    kpiApproval={kpiApproval} setKpiApproval={setKpiApproval} kpiChain={kpiChain} showToast={showToast}
+                    kpiApproval={kpiApprovalView} setKpiApproval={setKpiApproval} kpiChain={kpiChain} showToast={showToast}
                     growthOptions={growthOptions} growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
                     kpiStructure={kpiStructure}/>;
                 }
                 return <AchSelfDiagView currentUser={currentUser} kpiItems={kpiItems}
                   achScores={achScores} setAchScores={setAchScores} kpiSelfText={kpiSelfText} setKpiSelfText={setKpiSelfText}
-                  achProgress={achProgress} setAchProgress={setAchProgress} showToast={showToast}
+                  achProgress={achProgressFull} setAchProgress={editAchProgress} showToast={showToast}
                   growthOptions={growthOptions} growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
             kpiStructure={kpiStructure}
             contributions={contributions} setContributions={setContributions}/>;
               }
               // 타인평가 탭
-              return <AchPeerEvalView currentUser={currentUser} kpiItems={kpiItems}
-                kpiApproval={kpiApproval} setKpiApproval={setKpiApproval} kpiChain={kpiChain}
-                achScores={achScores} setAchScores={setAchScores} achProgress={achProgress} setAchProgress={setAchProgress}
+              return <AchPeerEvalView currentUser={currentUser} activeTargets={activeTargets} kpiItems={kpiItems}
+                kpiApproval={kpiApprovalView} setKpiApproval={setKpiApproval} kpiChain={kpiChain}
+                achScores={achScores} setAchScores={setAchScores} achProgress={achProgressFull} setAchProgress={editAchProgress}
                 achAssignments={achAssignments} showToast={showToast} kpiSelfText={kpiSelfText}
                 growthOptions={growthOptions} growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
             kpiStructure={kpiStructure}
             contributions={contributions} setContributions={setContributions}/>;
             })()
           : evalTab==="selfDiag"&&showSelfDiagTab
-          ? <SelfDiagView currentUser={currentUser} progressRows={progressRows} setProgressRows={setProgressRows}
+          ? <SelfDiagView currentUser={currentUser} progressRows={progressFull} setProgressRows={editProgress}
               leaderCompetencies={leaderCompetencies} memberCompetencies={memberCompetencies}
               scores={scores} setScores={setScores} essayAnswers={essayAnswers} setEssayAnswers={setEssayAnswers} showToast={showToast}/>
-          : <PeerEvalView currentUser={currentUser} assignments={assignments} progressRows={progressRows} setProgressRows={setProgressRows}
+          : <PeerEvalView currentUser={currentUser} assignments={assignments} progressRows={progressFull} setProgressRows={editProgress}
               leaderCompetencies={leaderCompetencies} memberCompetencies={memberCompetencies}
               scores={scores} setScores={setScores} essayAnswers={essayAnswers} setEssayAnswers={setEssayAnswers} showToast={showToast}/>
       }
