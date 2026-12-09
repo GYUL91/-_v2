@@ -54,6 +54,7 @@
   //     같은 행을 동시에 고친 경우 필드별로 합치고, 완료자(completedBy)는 합집합 → 상태·진행률은 resolvers 로 재계산.
   //  4. 저장 실패는 fs-save 이벤트로 화면에 알리고 자동 재시도한다.
   //  5. 앱이 등록한 guard 가 저장 직전에 막으면(시즌 마감 등) 저장하지 않고, 다시 시도하지도 않고 화면에 알린다.
+  //  6. 순서가 중요한 변경(KPI 제출·회수·컨펌·반려)은 자동저장에 맡기지 않고 swap 으로 바로 저장한다. 그 사이 상대방이 먼저 바꿨으면 저장하지 않는다.
   window.FS = {
     COL: "hr_megaline",
     BASE: "https://firestore.googleapis.com/v1/projects/" + FIREBASE_CONFIG.projectId + "/databases/(default)/documents",
@@ -195,6 +196,33 @@
       Object.keys(this._timers).forEach(d => { clearTimeout(this._timers[d]); delete this._timers[d]; this._kick(d); });
       await Promise.all(Object.keys(this._running).map(d => this._running[d]));
     },
+    // 순서가 중요한 변경을 바로 저장한다. key 의 서버 값이 내가 알고 있는 값(기준)과 같을 때만 sets([{path,value}])를 한 번에 쓰고 true.
+    // 그 사이 다른 사람이 바꿨으면 아무것도 쓰지 않고 false. true 면 화면 상태도 바로 같은 값으로 바꿔야 한다.
+    async swap(docName, key, sets) {
+      if (!(docName in this._base)) throw new Error("기준 데이터가 없어 저장하지 않음: " + docName);
+      await this.flush();
+      if (this.hasUnsaved()) throw new Error("아직 저장되지 않은 변경이 있습니다");
+      const self = this, seen = this._at(this._base[docName], key);
+      const read = Array.from(new Set(sets.map(s => s.path[0]).concat(key[0])));
+      const saved = srv => sets.every(s => self._eq(self._at(srv, s.path), self._fromFS(self._toFS(s.value))));   // 저장됐는데 응답만 못 받아 다시 누른 경우
+      const run = (async function () {
+        if (self.guard) await self.guard(docName);
+        const ok = await self._writeFresh(docName, read, srv => saved(srv) ? [] : self._eq(self._at(srv, key), seen) ? sets : null);
+        if (ok) sets.forEach(s => self.adopt(docName, s.path, s.value));
+        return ok;
+      })();
+      this._running[docName] = run.catch(function () {});   // 끝날 때까지 이 문서의 자동저장은 기다린다
+      try { return await run; }
+      catch(e) { if (e && e.refused) this._emit("refused", docName, e.message); throw e; }
+      finally { delete this._running[docName]; if (docName in this._pending && !this._timers[docName]) this._kick(docName); }
+    },
+    // 그 경로의 서버 값이 v 임을 저장 기준에 적는다 (undefined = 없음). 저장을 기다리는 값에도 넣어, 기다리던 저장이 옛 값으로 되돌리지 않게 한다.
+    adopt(docName, path, v) {
+      const op = v === undefined ? {path: path, del: true} : {path: path, value: this._fromFS(this._toFS(v))};
+      this._applyOp(this._base[docName], op);
+      if (docName in this._pending) { const p = this._clone(this._pending[docName]); this._applyOp(p, op); this._pending[docName] = p; }
+    },
+    _at(obj, path) { return path.reduce((o, k) => this._isMap(o) ? o[k] : undefined, obj); },
     // 아직 서버에 반영되지 않은 "실제 변경"이 있는지 (저장 중·재시도 대기 포함)
     hasUnsaved() {
       if (Object.keys(this._running).length || Object.keys(this._failed).length) return true;
@@ -317,26 +345,32 @@
       const last = op.path[op.path.length - 1];
       if (op.del) delete o[last]; else o[last] = this._clone(op.value);
     },
-    // 서버 최신본을 읽어 3-way 병합 → 그 사이 아무도 안 썼을 때만 저장. 겹치면 다시 읽어서 재시도.
+    // 서버 최신본을 읽어 3-way 병합한 것을 저장한다.
     async _mergeWrite(docName, fieldNames, local) {
+      const base = this._base[docName];
+      await this._writeFresh(docName, fieldNames, srv => fieldNames.map(f => ({path: [f], value: this._merge3(base[f], local[f], srv[f], docName, [f])})));
+      for (const f of fieldNames) base[f] = this._clone(local[f]);
+    },
+    // 서버 최신본(read 필드)을 읽어 make 가 만든 [{path,value}]를, 그 사이 아무도 안 썼을 때만 저장하고 true. 겹치면 다시 읽어서 재시도.
+    // make 가 빈 목록을 주면 저장할 것이 없으므로 true, null 을 주면 저장하지 않고 false.
+    async _writeFresh(docName, read, make) {
       let precondition = true;
       for (let attempt = 0; attempt < 8; attempt++) {
         if (attempt) await this._sleep(100 + Math.random() * 300 * attempt);
-        const srv = await this._getRaw(docName, 2, fieldNames);
-        const base = this._base[docName];
-        const body = {};
-        for (const f of fieldNames) {
-          const m = this._merge3(base[f], local[f], srv.data[f], docName, [f]);
-          if (m !== undefined) body[f] = this._toFS(m);
-        }
-        let url = this._docUrl(docName) + "&" + fieldNames.map(f => "updateMask.fieldPaths=" + encodeURIComponent(this._fp([f]))).join("&");
+        const srv = await this._getRaw(docName, 2, read);
+        const sets = make(srv.data);
+        if (!sets) return false;
+        if (!sets.length) return true;
+        const fields = {};
+        for (const s of sets) if (s.value !== undefined) this._setFS(fields, s.path, this._toFS(s.value));
+        let url = this._docUrl(docName) + "&" + sets.map(s => "updateMask.fieldPaths=" + encodeURIComponent(this._fp(s.path))).join("&");
         if (precondition && srv.exists && srv.updateTime) url += "&currentDocument.updateTime=" + encodeURIComponent(srv.updateTime);
         else if (precondition && !srv.exists) url += "&currentDocument.exists=false";
-        const res = await this._fetch(url, {method: "PATCH", headers: {"Content-Type": "application/json"}, body: JSON.stringify({fields: body})});
-        if (res.ok) { for (const f of fieldNames) base[f] = this._clone(local[f]); return; }
+        const res = await this._fetch(url, {method: "PATCH", headers: {"Content-Type": "application/json"}, body: JSON.stringify({fields: fields})});
+        if (res.ok) return true;
         const err = await this._err(res);
         if (res.status === 409 || /FAILED_PRECONDITION|ABORTED|ALREADY_EXISTS/.test(err)) continue;   // 그 사이 누가 저장함 → 다시
-        if (precondition && res.status === 400 && /INVALID_ARGUMENT/.test(err)) { console.warn("사전조건 거부 → 사전조건 없이 병합 저장:", err); precondition = false; continue; }
+        if (precondition && res.status === 400 && /INVALID_ARGUMENT/.test(err)) { console.warn("사전조건 거부 → 사전조건 없이 저장:", err); precondition = false; continue; }
         throw new Error("HTTP " + res.status + " " + err);
       }
       throw new Error("다른 사용자와 저장이 계속 겹칩니다");
@@ -708,6 +742,24 @@ function getKpiFormState(items,groups){
   if(!items.some(i=>i&&i.cat)) return "legacy";
   return checkKpiItems(items,groups).length?"mismatch":"ok";
 }
+// 성장평가에 빠진 것 → 문제 목록. 작성 중에는 options(관리자가 등록한 항목)도 함께 본다 — 고른 항목을 관리자가 지웠으면 다시 골라야 한다
+function checkGrowth(gs,options){
+  if(options&&!options.length) return ["성장평가: 선택할 항목이 아직 등록되지 않았습니다."];
+  const errs=[];
+  if(!gs?.optionId||(options&&!options.some(o=>o.id===gs.optionId))) errs.push("성장평가: 항목을 선택하세요.");
+  if(!String(gs?.description||"").trim()) errs.push("성장평가: 성장 계획을 입력하세요.");
+  return errs;
+}
+// KPI와 성장평가는 한 번에 제출하며, 하나라도 빠지면 제출할 수 없다 → 더 채울 것 목록 (빈 배열이면 제출할 수 있다)
+function checkKpiSubmit(items,groups,gs,options){
+  const noDesc=groups.filter(g=>items.some(i=>i&&i.cat===g.id&&!String(i.desc||"").trim()));
+  return [...checkKpiItems(items,groups),...noDesc.map(g=>`${g.name}: 목표·세부 내용을 모두 입력하세요.`),...checkGrowth(gs,options)];
+}
+// KPI 컨펌 이력 표시 색 (그 밖의 제출·컨펌은 파란색)
+const KPI_LOG_STYLE={"반려":"bg-red-900/40 text-red-400","회수":"bg-slate-600/60 text-slate-200"};
+const kpiLogStyle=action=>KPI_LOG_STYLE[action]||"bg-blue-900/40 text-blue-400";
+// KPI를 제출했다가 본인이 회수해서 고치고 있는 상태
+function isKpiWithdrawn(appr){return appr?.status==="작성중"&&(appr.history||[]).slice(-1)[0]?.action==="회수";}
 // 이 KPI가 어느 구분(① 연계과제 70점 / ② 핵심과제 30점)인지 보여주는 표시. mini=번호만, showNone=구분 없는 항목도 표시
 function KpiCatBadge({cat,groups,mini,showNone}){
   const g=(groups||KPI_GROUPS_DEFAULT).find(x=>x.id===cat);
@@ -715,6 +767,18 @@ function KpiCatBadge({cat,groups,mini,showNone}){
   const st=KPI_GROUP_STYLE[g.id];
   if(mini) return <span className={`font-bold shrink-0 ${st.txt}`} title={`${g.name} (${g.points}점)`}>{g.no}</span>;
   return <span className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-bold shrink-0 whitespace-nowrap ${st.chip}`} title={`${g.name} — 이 구분의 배점 합계 ${g.points}점`}>{g.no} {g.short}({g.points}점)</span>;
+}
+
+// 성장평가에서 고른 항목과 계획 (보기만)
+function GrowthPlan({gs}){
+  return (
+    <div className="rounded-xl border border-slate-700/50 bg-slate-900/40 p-4">
+      <div className="text-xs font-semibold text-slate-400 mb-1">선택 항목</div>
+      <div className="font-semibold text-slate-200 break-words">{gs.optionTitle}</div>
+      <div className="mt-3 text-xs font-semibold text-slate-400 mb-1">성장 계획</div>
+      <p className="text-sm text-slate-300 whitespace-pre-wrap break-words">{gs.description||"(작성하지 않음)"}</p>
+    </div>
+  );
 }
 
 function initKpiApproval() {
@@ -2932,7 +2996,7 @@ function UnsavedModal({tabLabel, onStay, onLeave}) {
 
 // ── 관리자 뷰 ──────────────────────────────────────────────────────────────────
 // ── 성장평가 관리 패널 (별도 컴포넌트) ──────────────────────────────────────
-function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGrowthSelections,activeTargets,showToast,stopIfClosed}) {
+function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGrowthSelections,activeTargets,showToast,stopIfClosed,kpiApproval}) {
   const [newTitle,setNewTitle] = useState("");
   const addOpt = () => {
     if(!newTitle.trim()){showToast("항목명을 입력하세요.");return;}
@@ -2945,7 +3009,7 @@ function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGr
       <div className="flex items-center justify-between">
         <div>
           <h2 className="text-lg font-bold text-slate-100">성장평가 관리</h2>
-          <p className="text-xs text-slate-400 mt-1">피평가자가 선택할 수 있는 성장평가 항목을 설정합니다. 가산점 : 5점.</p>
+          <p className="text-xs text-slate-400 mt-1">피평가자가 선택할 수 있는 성장평가 항목을 설정합니다. 가산점 : 5점. 성장평가는 KPI와 함께 제출·컨펌됩니다.</p>
         </div>
         <Btn primary onClick={()=>{try{localStorage.setItem("hr_growth_options",JSON.stringify(growthOptions));}catch(e){}showToast("저장되었습니다.");}}>💾 저장</Btn>
       </div>
@@ -2958,7 +3022,7 @@ function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGr
             className="flex-1 h-9 rounded-xl border border-slate-600 bg-slate-700 text-slate-100 px-3 text-sm focus:outline-none focus:border-indigo-500"/>
           <Btn primary onClick={addOpt}>+ 추가</Btn>
         </div>
-        {growthOptions.length===0&&<p className="text-sm text-slate-500 text-center py-4">아직 성장평가 항목이 없습니다.</p>}
+        {growthOptions.length===0&&<p className="rounded-xl border border-amber-700/50 bg-amber-900/20 px-4 py-3 text-sm text-amber-300">아직 성장평가 항목이 없습니다. 항목이 없으면 피평가자가 KPI를 제출할 수 없습니다.</p>}
         <div className="space-y-2">
           {growthOptions.map((opt,idx)=>(
             <div key={opt.id} className="flex items-center justify-between rounded-xl bg-slate-700/50 border border-slate-600 px-4 py-2.5">
@@ -2966,7 +3030,7 @@ function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGr
                 <span className="w-6 h-6 rounded-full bg-indigo-900/50 border border-indigo-700/50 flex items-center justify-center text-xs font-bold text-indigo-400">{idx+1}</span>
                 <span className="text-sm font-semibold text-slate-200">{opt.title}</span>
               </div>
-              <button onClick={()=>{if(window.confirm("삭제하시겠습니까?"))setGrowthOptions(prev=>prev.filter(o=>o.id!==opt.id));}}
+              <button onClick={()=>{if(window.confirm("삭제하시겠습니까?\n\n· 이미 제출한 사람의 성장평가는 그대로 남습니다.\n· 이 항목을 골라 두고 아직 제출하지 않은 사람은 다시 골라야 제출할 수 있습니다."))setGrowthOptions(prev=>prev.filter(o=>o.id!==opt.id));}}
                 className="text-xs text-red-400 hover:text-red-300 px-2 py-1">삭제</button>
             </div>
           ))}
@@ -2983,7 +3047,8 @@ function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGr
             {activeTargets.map(t=>{
               const gs=growthSelections[t.empNo]||{};
               const isSelfIncomplete=gs.selfDiagStatus==="미완료";
-              const dispStatus=isSelfIncomplete?"미완료":(gs.status||"미작성");
+              const kst=(kpiApproval[t.empNo]||{}).status;   // 성장평가는 KPI와 함께 제출·확정된다. 평가자가 확인한 것(완료)만 따로 저장한다
+              const dispStatus=isSelfIncomplete?"미완료":gs.status==="완료"?"완료":!gs.optionId?"미작성":["제출됨","컨펌중","확정","반려"].includes(kst)?kst:"작성중";
               const dispScore=isSelfIncomplete?0:gs.score;
               return (
                 <tr key={t.empNo} className="hover:bg-slate-700/30 align-top">
@@ -2992,7 +3057,7 @@ function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGr
                   <td className="px-3 py-2.5 text-xs text-slate-300 break-words">{gs.optionTitle||<span className="text-slate-600">-</span>}</td>
                   <td className="px-3 py-2.5 text-xs text-slate-300 leading-relaxed"><div className="whitespace-pre-wrap" style={{overflowWrap:"anywhere"}}>{gs.description||<span className="text-slate-600">-</span>}</div></td>
                   <td className="px-3 py-2.5 whitespace-nowrap">
-                    <span className={"rounded-full px-2 py-0.5 text-[10px] font-semibold "+(isSelfIncomplete?"bg-red-900/40 text-red-400":dispStatus==="완료"?"bg-green-900/40 text-green-400":dispStatus==="제출됨"?"bg-blue-900/40 text-blue-400":"bg-slate-700/30 text-slate-500")}>
+                    <span className={"rounded-full px-2 py-0.5 text-[10px] font-semibold "+(isSelfIncomplete||dispStatus==="반려"?"bg-red-900/40 text-red-400":["완료","확정"].includes(dispStatus)?"bg-green-900/40 text-green-400":["제출됨","컨펌중"].includes(dispStatus)?"bg-blue-900/40 text-blue-400":"bg-slate-700/30 text-slate-500")}>
                       {dispStatus}
                     </span>
                   </td>
@@ -3000,7 +3065,7 @@ function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGr
                   <td className="px-3 py-2 text-center whitespace-nowrap">
                     <button
                       disabled={!gs.optionId&&!gs.status&&!gs.selfDiagStatus}
-                      onClick={()=>{if(stopIfClosed()) return;if(window.confirm(`${t.name}의 성장평가 설정을 초기화하시겠습니까?\n(선택 항목, 서술, 상태, 점수가 모두 삭제됩니다.)`)){setGrowthSelections(prev=>{const n={...prev};delete n[t.empNo];return n;});showToast(`${t.name}의 성장평가가 초기화되었습니다.`);}}}
+                      onClick={()=>{if(stopIfClosed()) return;if(window.confirm(`${t.name}의 성장평가 설정을 초기화하시겠습니까?\n(선택 항목, 서술, 상태, 점수가 모두 삭제됩니다.)`+(["제출됨","컨펌중","확정"].includes(kst)?"\n\n이미 KPI와 함께 제출했으므로, 본인이 다시 작성하려면 'KPI 설정 현황'에서 재작성 요청을 해야 합니다.":""))){setGrowthSelections(prev=>{const n={...prev};delete n[t.empNo];return n;});showToast(`${t.name}의 성장평가가 초기화되었습니다.`);}}}
                       className="text-xs px-2 py-1 rounded-lg bg-red-900/30 text-red-400 hover:bg-red-900/60 hover:text-red-300 disabled:opacity-30 disabled:cursor-not-allowed transition">
                       초기화
                     </button>
@@ -3023,7 +3088,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
   evalType,setEvalType,kpiChain,setKpiChain,kpiApproval,kpiItems,achProgress,setAchProgress,achScores,achWeights,setAchWeights,
   achAssignments,setAchAssignments,finalWeights,setFinalWeights,essayAnswers,
   growthOptions,setGrowthOptions,growthSelections,setGrowthSelections,
-  kpiStructure,setKpiStructure,setKpiApproval,contributions,setContributions}) {
+  kpiStructure,setKpiStructure,moveKpi,contributions,setContributions}) {
 
   // '공통'과 '역량평가'가 보던 탭을 따로 기억한다 (하나로 같이 쓰면 다른 쪽에 없는 탭이 골라져 빈 화면이 나온다)
   const [tabs,setTabs] = useState({"공통":"employees","역량":"dashboard"});
@@ -3090,19 +3155,15 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
     if (closed) showToast("⚠ 마감된 시즌입니다. 시즌 관리에서 마감을 '해제'한 뒤에 할 수 있습니다.");
     return closed;
   };
-  // 예전 방식·기준과 다른 KPI를 '반려(재작성 요청)'로 되돌린다. 작성 내용(KPI 항목)은 그대로 두고 상태만 바꾼다.
-  const requestKpiRewrite=(t)=>{
+  // 기준과 다르거나 성장평가가 빠진 채 제출된 KPI를 '반려(재작성 요청)'로 되돌린다. 작성 내용은 그대로 두고 상태만 바꾼다.
+  const requestKpiRewrite=(t,offForm)=>{
     if (stopIfClosed()) return;
+    const basis=kpiGroupsNow.filter(g=>g.count>0).map(g=>`${g.name} ${g.points}점(${g.count}개)`).join(" + ");
     setConfirmModal({
-      message:`${t.name}의 KPI를 '반려(재작성 요청)' 상태로 되돌리시겠습니까?\n\n· 작성한 KPI 내용은 지워지지 않습니다.\n· 본인이 새 KPI 구성에 맞게 고쳐서 다시 제출해야 하고, 컨펌도 처음부터 다시 진행됩니다.`,
-      onConfirm:()=>{
-        const basis=kpiGroupsNow.filter(g=>g.count>0).map(g=>`${g.name} ${g.points}점(${g.count}개)`).join(" + ");
-        setKpiApproval(p=>{
-          const cur=p[t.empNo]||{status:"대기중",currentStageIdx:0,history:[]};
-          return {...p,[t.empNo]:{...cur,status:"반려",currentStageIdx:0,
-            history:[...(cur.history||[]),{stageIdx:-1,actor:"admin",action:"반려",comment:`KPI 구성 기준 변경에 따른 재작성 요청 — ${basis}에 맞게 다시 작성해 주세요.`,ts:new Date().toLocaleDateString()}]}};
-        });
-        showToast(`${t.name}에게 KPI 재작성을 요청했습니다.`);
+      message:`${t.name}의 KPI를 '반려(재작성 요청)' 상태로 되돌리시겠습니까?\n\n· 작성한 KPI와 성장평가 내용은 지워지지 않습니다.\n· 본인이 ${offForm?"새 KPI 구성에 맞게 고쳐서":"성장평가까지 모두 작성해서"} 다시 제출해야 하고, 컨펌도 처음부터 다시 진행됩니다.`,
+      onConfirm:async()=>{
+        const comment=offForm?`KPI 구성 기준 변경에 따른 재작성 요청 — ${basis}에 맞게 다시 작성해 주세요.`:"성장평가가 빠져 있어 재작성을 요청합니다 — 성장평가까지 모두 작성해서 다시 제출해 주세요.";
+        if (await moveKpi(t.empNo,{status:"반려",currentStageIdx:0},{stageIdx:-1,action:"반려",comment})) showToast(`${t.name}에게 KPI 재작성을 요청했습니다.`);
       }
     });
   };
@@ -3412,6 +3473,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                 {/* KPI 진행현황 */}
                 {achAdminTab==="achDashboard"&&(
                   <div className="max-w-5xl mx-auto space-y-4">
+                    {growthOptions.length===0&&<div className="rounded-2xl border border-amber-700/50 bg-amber-900/20 px-5 py-3 text-sm text-amber-300">⚠ 성장평가 항목이 하나도 없어 지금은 아무도 KPI를 제출할 수 없습니다. '🌱 성장평가 관리'에서 항목을 추가해 주세요.</div>}
                     <div className="grid grid-cols-4 gap-3">
                       {[
                         ["📝","KPI 제출대기",activeTargets.filter(t=>["대기중","작성중"].includes(kpiApproval[t.empNo]?.status)).length,""],
@@ -3429,7 +3491,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                     <div className="rounded-2xl border border-slate-700/50 bg-slate-800 overflow-hidden shadow-xl">
                       <div className="px-5 py-3 border-b border-slate-700/50">
                         <div className="font-bold text-sm">KPI 설정 현황</div>
-                        <p className="text-[11px] text-slate-400 mt-1">현재 KPI 구성 기준: {kpiGroupsNow.filter(g=>g.count>0).map(g=>`${g.no} ${g.name} ${g.points}점(${g.count}개)`).join(" + ")}. 기준과 다르게 이미 제출·확정된 KPI는 [재작성 요청]으로 본인에게 되돌릴 수 있습니다(작성 내용은 그대로 유지).</p>
+                        <p className="text-[11px] text-slate-400 mt-1">현재 KPI 구성 기준: {kpiGroupsNow.filter(g=>g.count>0).map(g=>`${g.no} ${g.name} ${g.points}점(${g.count}개)`).join(" + ")}. 기준과 다르거나 성장평가가 빠진 채 제출·확정된 KPI는 [재작성 요청]으로 본인에게 되돌릴 수 있습니다(작성 내용은 그대로 유지).</p>
                       </div>
                       <div className="overflow-x-auto">
                       <table className="w-full text-sm">
@@ -3446,6 +3508,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                             const formErrs=form==="mismatch"?checkKpiItems(items2,kpiGroupsNow):[];
                             const sentIn=["제출됨","컨펌중","확정"].includes(appr.status);
                             const offForm=form==="legacy"||form==="mismatch";
+                            const noGrowth=sentIn&&checkGrowth(growthSelections[t.empNo]).length>0;   // 예전 방식으로 성장평가 없이 제출된 KPI
                             const achStarted=isAchSelfDiagDone(achProgress,t.empNo)||ACH_EVAL_STAGES.some(s=>(getAchRow(achProgress,t.empNo,s)?.completedBy||[]).length>0);
                             return (
                               <tr key={t.empNo} className="hover:bg-slate-700">
@@ -3459,15 +3522,15 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                                 <td className="px-4 py-3 text-xs whitespace-nowrap">
                                   {form==="none"?<span className="text-slate-500">-</span>
                                     :!sentIn?(form==="legacy"?<span className="rounded-full bg-amber-900/40 px-2 py-0.5 text-[11px] font-semibold text-amber-400" title="예전 방식으로 작성 중 — 본인이 KPI 화면을 열면 새 구성 칸으로 옮겨집니다">이전 형식(작성중)</span>:<span className="text-[11px] text-slate-400">작성 중</span>)
-                                    :form==="ok"?<span className="rounded-full bg-green-900/40 px-2 py-0.5 text-[11px] font-semibold text-green-400">✓ 충족</span>
+                                    :form==="ok"?(noGrowth?<span className="rounded-full bg-amber-900/40 px-2 py-0.5 text-[11px] font-semibold text-amber-400" title="성장평가를 다 쓰지 않고 제출한 KPI">성장평가 없음</span>:<span className="rounded-full bg-green-900/40 px-2 py-0.5 text-[11px] font-semibold text-green-400">✓ 충족</span>)
                                     :form==="legacy"?<span className="rounded-full bg-amber-900/40 px-2 py-0.5 text-[11px] font-semibold text-amber-400" title="구분(연계/핵심) 없이 예전 방식으로 제출된 KPI">이전 형식</span>
                                     :<span className="rounded-full bg-red-900/40 px-2 py-0.5 text-[11px] font-semibold text-red-400" title={formErrs.join("\n")}>기준 불일치</span>}
                                 </td>
                                 <td className="px-4 py-3 text-xs text-slate-500">{achStatus}</td>
                                 <td className="px-4 py-3 text-xs whitespace-nowrap">
-                                  {sentIn&&offForm&&!achStarted?(
-                                    <button onClick={()=>requestKpiRewrite(t)} className="rounded-lg bg-amber-900/30 px-2.5 py-1 text-xs font-semibold text-amber-400 hover:bg-amber-900/60 hover:text-amber-300 transition">재작성 요청</button>
-                                  ):sentIn&&offForm?<span className="text-[11px] text-slate-500" title="업적 자기진단·평가가 이미 진행되어 되돌릴 수 없습니다.">평가 진행 중</span>
+                                  {sentIn&&(offForm||noGrowth)&&!achStarted?(
+                                    <button onClick={()=>requestKpiRewrite(t,offForm)} className="rounded-lg bg-amber-900/30 px-2.5 py-1 text-xs font-semibold text-amber-400 hover:bg-amber-900/60 hover:text-amber-300 transition">재작성 요청</button>
+                                  ):sentIn&&(offForm||noGrowth)?<span className="text-[11px] text-slate-500" title="업적 자기진단·평가가 이미 진행되어 되돌릴 수 없습니다.">평가 진행 중</span>
                                   :<span className="text-slate-600">-</span>}
                                 </td>
                               </tr>
@@ -3746,7 +3809,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                 {/* 업적 평가 결과 */}
                 {achAdminTab==="growthAdmin"&&(
                   <GrowthAdminPanel growthOptions={growthOptions} setGrowthOptions={setGrowthOptions}
-                    growthSelections={growthSelections} setGrowthSelections={setGrowthSelections} activeTargets={activeTargets} showToast={showToast} stopIfClosed={stopIfClosed}/>
+                    growthSelections={growthSelections} setGrowthSelections={setGrowthSelections} activeTargets={activeTargets} showToast={showToast} stopIfClosed={stopIfClosed} kpiApproval={kpiApproval}/>
                 )}
                 {achAdminTab==="kpiStructure"&&(()=>{
                   const sum=kpiStructDraft.reduce((a,g)=>a+(Number(g.points)||0),0);
@@ -4796,7 +4859,7 @@ function FinalResultsDashboard(props) {
   );
 }
 
-function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApproval,kpiChain,showToast,growthOptions,growthSelections,setGrowthSelections,kpiStructure}) {
+function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,moveKpi,kpiChain,showToast,growthOptions,growthSelections,setGrowthSelections,kpiStructure}) {
   const empNo=currentUser.empNo;
   const approval=kpiApproval[empNo]||{status:"대기중",currentStageIdx:0,history:[]};
   const groups=getKpiGroups(kpiStructure);
@@ -4831,10 +4894,13 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
   const viewItems=canEdit?draft:(kpiItems[empNo]||[]).filter(Boolean);   // 제출·확정 후에는 저장된 내용 그대로
   const viewLegacy=!canEdit&&viewItems.length>0&&!viewItems.some(i=>i.cat);
   const totalW=viewItems.reduce((a,i)=>a+(Number(i.weight)||0),0);
-  const draftErrs=canEdit?checkKpiItems(draft,groups):[];
+  const gs=growthSelections[empNo]||{};
+  const missing=canEdit?checkKpiSubmit(draft,groups,gs,growthOptions):[];   // 제출하기 전에 더 채울 것 (KPI와 성장평가를 한 번에 제출한다)
+  const growthErrs=checkGrowth(gs,canEdit?growthOptions:null);
   // 내 KPI를 컨펌할 사람 (컨펌자가 지정된 단계만). done = 마지막으로 제출한 뒤의 컨펌 기록
   const history=approval.history||[];
   const sinceSubmit=history.slice(history.map(h=>h.action==="제출").lastIndexOf(true)+1);
+  const canWithdraw=isSubmitted&&!sinceSubmit.some(h=>h.action==="컨펌");   // 아직 아무도 컨펌하지 않았으면 본인이 회수해서 고칠 수 있다
   const steps=getValidKpiStages(kpiChain,empNo).map(stage=>{
     const idx=KPI_CONFIRM_STAGES.indexOf(stage);
     return {stage,idx,evs:kpiChain[empNo][stage].filter(e=>e&&e!==NONE),done:sinceSubmit.find(h=>h.action==="컨펌"&&h.stageIdx===idx)};
@@ -4844,7 +4910,6 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
   const currentChainIdx=isConfirmed?chainStages.length-1:!isSubmitted?0:nowAt>=0?nowAt+1:1;
   const lastRejection=history.filter(h=>h.action==="반려").slice(-1)[0];
   const rejectedAt=approval.status==="반려"&&lastRejection?steps.findIndex(s=>s.idx===lastRejection.stageIdx)+1:0;   // 반려한 단계의 위치. 0 = 없음 (관리자의 재작성 요청 포함)
-  const scroller=React.useRef(null);
 
   const upd=(id,patch)=>setDraft(p=>p.map(i=>i.id===id?{...i,...patch}:i));
   const removeItem=id=>setDraft(p=>p.filter(i=>i.id!==id));
@@ -4855,17 +4920,18 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
     setKpiItems(p=>({...p,[empNo]:cleanItems(keep)}));
     showToast("임시저장되었습니다.");
   };
-  const submit=()=>{
-    const errs=checkKpiItems(draft,groups);
-    if(errs.length){showToast("⚠ 제출할 수 없습니다. "+errs[0]);return;}
-    setKpiItems(p=>({...p,[empNo]:cleanItems(draft)}));
-    setKpiApproval(p=>({...p,[empNo]:{...p[empNo],status:"제출됨",currentStageIdx:0,
-      history:[...(p[empNo]?.history||[]),{stageIdx:-1,actor:empNo,action:"제출",comment:"",ts:new Date().toLocaleDateString()}]}}));
-    showToast("KPI가 제출되었습니다.");
-    scroller.current.scrollTop=0;   // 제출 버튼은 맨 아래에 있으므로, 위에 뜨는 컨펌권자 안내가 바로 보이게 올린다
+  // 성장평가는 KPI와 함께 제출한다. 여기서 고치면 그 뒤 단계(본인진단·평가자 확인) 기록은 버린다 — KPI가 다시 확정된 뒤 새로 한다
+  const setGS=patch=>setGrowthSelections(p=>{const o=p[empNo]||{};return {...p,[empNo]:{optionId:o.optionId||"",optionTitle:o.optionTitle||"",description:o.description||"",...patch,status:"작성중"}};});
+  const submit=async()=>{
+    if(missing.length){showToast("⚠ 제출할 수 없습니다. "+missing[0]);return;}
+    if(await moveKpi(empNo,{status:"제출됨",currentStageIdx:0},{stageIdx:-1,action:"제출"},cleanItems(draft))) showToast("KPI와 성장평가를 제출했습니다.");   // 화면이 새로 만들어져 맨 위(컨펌권자 안내)부터 보인다
+  };
+  const withdraw=async()=>{
+    if(!window.confirm("제출한 KPI와 성장평가를 회수하시겠습니까?\n\n· 작성한 내용은 그대로 남고, 고쳐서 다시 제출할 수 있습니다.\n· 다시 제출하기 전까지는 컨펌이 진행되지 않습니다.")) return;
+    if(await moveKpi(empNo,{status:"작성중",currentStageIdx:0},{stageIdx:-1,action:"회수"})) showToast("회수했습니다. 고친 뒤 다시 제출해 주세요.");
   };
   return (
-    <div ref={scroller} className="flex-1 overflow-y-auto bg-slate-800/60 p-6">
+    <div className="flex-1 overflow-y-auto bg-slate-800/60 p-6">
       <div className="max-w-3xl mx-auto space-y-5">
         {/* 헤더 */}
         <div className="rounded-2xl overflow-hidden shadow-sm" style={{background:"linear-gradient(135deg,#1e293b,#334155)"}}>
@@ -4890,6 +4956,7 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
                   const s=viewItems.filter(i=>i.cat===g.id).reduce((a,i)=>a+(Number(i.weight)||0),0);
                   return <span key={g.id} className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${KPI_GROUP_STYLE[g.id].chip}`}>{g.no} {g.name} {s}/{g.points}점 · {g.count}개</span>;
                 })}
+                <span className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${growthErrs.length?"border-slate-500/60 bg-slate-700/50 text-slate-300":"border-indigo-500/60 bg-indigo-900/50 text-indigo-300"}`}>🌱 성장평가 {growthErrs.length?"작성 전":"✓ 작성됨"}</span>
               </div>
             )}
           </div>
@@ -4922,7 +4989,7 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
               <div className="text-2xl leading-7">⏳</div>
               <div>
                 <h3 className="text-lg font-bold text-slate-100">KPI 컨펌 진행 중입니다</h3>
-                {nowAt>=0&&<p className="mt-1 text-xs text-slate-300 leading-relaxed">제출한 KPI를 아래 컨펌권자가 확인합니다. 컨펌이 끝나면 KPI가 확정되고, 업적 자기진단을 할 수 있습니다.</p>}
+                {nowAt>=0&&<p className="mt-1 text-xs text-slate-300 leading-relaxed">제출한 KPI와 성장평가를 아래 컨펌권자가 확인합니다. 컨펌이 끝나면 확정되고, 업적 자기진단을 할 수 있습니다.</p>}
               </div>
             </div>
             <div className="px-5 py-4">
@@ -4948,7 +5015,16 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
                 {nowAt<0&&<p className="rounded-xl border border-amber-700/50 bg-amber-900/20 px-4 py-3 text-sm text-amber-300">컨펌할 사람이 아직 지정되지 않았습니다. 인사 담당자에게 문의해 주세요.</p>}
               </div>
               <p className="mt-3 text-[11px] text-slate-400">컨펌 결과는 새로고침(F5)하면 보입니다.</p>
+              <div className="mt-4 pt-4 border-t border-slate-700/50 flex items-center justify-between gap-3 flex-wrap">
+                <p className="text-xs text-slate-300 leading-relaxed">{canWithdraw?"고칠 내용이 있으면 컨펌권자가 컨펌하기 전까지 회수해서 고칠 수 있습니다.":"컨펌이 시작되어 회수할 수 없습니다. 고칠 내용이 있으면 컨펌권자에게 반려를 요청해 주세요."}</p>
+                {canWithdraw&&<Btn onClick={withdraw}>↩ 회수하기</Btn>}
+              </div>
             </div>
+          </div>
+        )}
+        {isKpiWithdrawn(approval)&&(
+          <div className="rounded-2xl border border-amber-700/50 bg-amber-900/20 px-5 py-4 text-sm text-amber-300 leading-relaxed">
+            ↩ 회수한 KPI입니다. 고친 뒤 맨 아래 <strong>'제출하기'</strong>를 눌러야 컨펌이 다시 진행됩니다.
           </div>
         )}
         {approval.history?.length>0&&(
@@ -4957,7 +5033,7 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
             <div className="divide-y divide-slate-700/30">
               {[...approval.history].reverse().map((h,i)=>(
                 <div key={i} className="flex items-center gap-3 px-5 py-3">
-                  <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${["컨펌","제출","재제출"].includes(h.action)?"bg-blue-900/40 text-blue-400":"bg-red-900/40 text-red-400"}`}>{h.action}</span>
+                  <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${kpiLogStyle(h.action)}`}>{h.action}</span>
                   <span className="text-sm text-slate-300">{getPerson(h.actor).name}</span>
                   {h.comment&&<span className="text-xs text-slate-400 flex-1 truncate italic">"{h.comment}"</span>}
                   <span className="text-xs text-slate-300 shrink-0">{h.ts}</span>
@@ -4972,7 +5048,7 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
             <div className="flex-1">
               <div className="flex items-center gap-2 mb-1"><span className="text-sm font-bold text-red-700">KPI 반려됨</span><span className="text-xs text-red-400">{lastRejection.ts} · {getPerson(lastRejection.actor).name}</span></div>
               <p className="text-sm text-red-700 leading-relaxed">{lastRejection.comment||"(반려 의견 없음)"}</p>
-              <p className="mt-2 text-xs text-red-500">항목을 수정하거나 삭제한 후 다시 제출하세요.</p>
+              <p className="mt-2 text-xs text-red-500">KPI와 성장평가를 고친 뒤 맨 아래 '제출하기'를 눌러 다시 제출하세요.</p>
             </div>
           </div>
         )}
@@ -5014,7 +5090,8 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
           const sum=its.reduce((a,i)=>a+(Number(i.weight)||0),0);
           const fixed=g.count===1&&its.length<=1;   // 항목이 하나면 배점 자동
           const over=its.length>g.count;
-          const done=sum===g.points&&its.length===g.count;
+          const blank=canEdit&&its.some(i=>!String(i.title||"").trim()||!String(i.desc||"").trim());   // 과제명이나 세부 내용이 빈 항목
+          const done=sum===g.points&&its.length===g.count&&!blank;
           return (
             <div key={g.id} className={`rounded-2xl border border-slate-700/50 border-l-4 ${st.bar} bg-slate-800 shadow-sm overflow-hidden`}>
               <div className="px-5 py-4 border-b border-slate-700/50 flex items-start justify-between gap-3">
@@ -5028,7 +5105,7 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
                 </div>
                 <div className={`text-right shrink-0 ${done?"text-green-400":"text-amber-400"}`}>
                   <div className="text-xl font-black">{sum}<span className="text-xs font-semibold text-slate-400"> / {g.points}점</span></div>
-                  <div className="text-[10px] font-semibold">{done?"✓ 완료":sum<g.points?`${g.points-sum}점 남음`:sum>g.points?`${sum-g.points}점 초과`:`항목 ${g.count}개 필요`}</div>
+                  <div className="text-[10px] font-semibold">{done?"✓ 완료":sum<g.points?`${g.points-sum}점 남음`:sum>g.points?`${sum-g.points}점 초과`:its.length!==g.count?`항목 ${g.count}개 필요`:"내용 입력 필요"}</div>
                 </div>
               </div>
               <div className="divide-y divide-slate-700/40">
@@ -5051,7 +5128,7 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
                       )}
                       {over&&<button onClick={()=>removeItem(item.id)} title="이 항목 삭제" className="w-8 h-8 shrink-0 rounded-lg border border-red-700/50 bg-red-900/30 text-xs text-red-400 hover:bg-red-900/60">✕</button>}
                     </div>
-                    <textarea value={item.desc||""} onChange={e=>upd(item.id,{desc:e.target.value})} rows={2} placeholder="목표·세부 내용 (선택)"
+                    <textarea value={item.desc||""} onChange={e=>upd(item.id,{desc:e.target.value})} rows={2} placeholder="목표·세부 내용"
                       className="w-full rounded-xl border border-slate-600 bg-slate-700 text-slate-100 px-3 py-2 text-sm resize-y focus:outline-none focus:border-indigo-500"/>
                   </div>
                 ):(
@@ -5074,72 +5151,57 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
             현재 구성에 없는 구분의 항목: {viewItems.filter(i=>!activeGroups.some(g=>g.id===i.cat)).map(i=>`${i.title} (${i.weight}점)`).join(", ")}
           </div>
         )}
-        <div className={`rounded-2xl border px-5 py-3 flex items-center justify-between gap-3 flex-wrap ${totalW===totalPoints&&!draftErrs.length?"border-green-700/50 bg-green-900/20":"border-slate-700/50 bg-slate-800"}`}>
+        <div className={`rounded-2xl border px-5 py-3 flex items-center justify-between gap-3 flex-wrap ${totalW===totalPoints?"border-green-700/50 bg-green-900/20":"border-slate-700/50 bg-slate-800"}`}>
           <span className="text-xs text-slate-400">{activeGroups.map(g=>`${g.no} ${g.short} ${g.points}점`).join(" + ")} = {totalPoints}점</span>
           <span className={`text-sm font-bold ${totalW===totalPoints?"text-green-400":totalW>totalPoints?"text-red-400":"text-slate-300"}`}>합계 {totalW}/{totalPoints}점{totalW===totalPoints?" ✓":""}</span>
         </div>
-        {canEdit&&draftErrs.length>0&&(
-          <div className="rounded-2xl border border-slate-700/50 bg-slate-900/40 px-5 py-3 text-xs text-slate-400">
-            <div className="font-semibold text-slate-300 mb-1">제출 전에 확인하세요</div>
-            <ul className="list-disc pl-5 space-y-0.5">{draftErrs.map(e=><li key={e}>{e}</li>)}</ul>
-          </div>
-        )}
-
-        {/* 성장평가 섹션 */}
-        {(()=>{
-          const gs=growthSelections[empNo]||{};
-          const isGSS=gs.status==="제출됨"||gs.status==="완료";
-          const setGS=(patch)=>setGrowthSelections(prev=>({...prev,[empNo]:{...(prev[empNo]||{}),...patch}}));
-          return (
-            <div className="rounded-2xl border border-indigo-700/40 bg-slate-800 p-5 shadow-xl">
-              <div className="flex items-center gap-2 mb-3">
-                <span className="text-lg">🌱</span>
-                <h3 className="text-sm font-bold text-slate-100">성장평가 <span className="ml-1 text-xs text-indigo-400 font-normal">(가산점 : 5점)</span></h3>
-                {gs.status==="완료"&&<span className="ml-auto text-xs text-green-400 font-semibold">✓ {gs.score!=null?gs.score+"점 ":""}확인완료</span>}
-                {gs.status==="제출됨"&&<span className="ml-auto text-xs text-blue-400">제출됨 · 확인 대기중</span>}
+        {/* 성장평가 — KPI와 함께 제출한다 */}
+        <div className="rounded-2xl border border-slate-700/50 border-l-4 border-l-indigo-500 bg-slate-800 shadow-sm overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-700/50 flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-base font-bold text-indigo-300">🌱 성장평가</h3>
+                <span className="rounded-full border border-indigo-500/60 bg-indigo-900/50 px-2.5 py-0.5 text-xs font-bold text-indigo-300">가산점 5점</span>
               </div>
-              {growthOptions.length===0?(
-                <p className="text-sm text-slate-500 text-center py-3">관리자가 성장평가 항목을 아직 설정하지 않았습니다.<br/><span className="text-xs">관리자에게 문의하세요.</span></p>
-              ):(
-                <div className="space-y-3">
-                  <div>
-                    <label className="text-xs font-semibold text-slate-400 mb-1 block">항목 선택</label>
-                    <select value={gs.optionId||""} disabled={isGSS}
-                      onChange={e=>{const opt=growthOptions.find(o=>o.id===e.target.value);setGS({optionId:e.target.value,optionTitle:opt?.title||"",status:"작성중"});}}
-                      className="h-10 w-full rounded-xl border border-slate-600 bg-slate-700 text-slate-100 px-3 text-sm focus:outline-none focus:border-indigo-500">
-                      <option value="">— 성장평가 항목을 선택하세요 —</option>
-                      {growthOptions.map(opt=><option key={opt.id} value={opt.id}>{opt.title}</option>)}
-                    </select>
-                  </div>
-                  {gs.optionId&&(
-                    <div>
-                      <label className="text-xs font-semibold text-slate-400 mb-1 block">성장 계획 서술</label>
-                      <textarea value={gs.description||""} disabled={isGSS} rows={4}
-                        onChange={e=>setGS({description:e.target.value,status:"작성중"})}
-                        placeholder="본인의 성장 목표와 구체적인 실행 계획을 작성하세요."
-                        className={"w-full rounded-xl border px-3 py-2.5 text-sm resize-none focus:outline-none "+(isGSS?"border-slate-600 bg-slate-700/50 text-slate-400 cursor-default":"border-slate-600 bg-slate-700 text-slate-100 focus:border-indigo-500")}/>
-                    </div>
-                  )}
-                  {!isGSS&&gs.optionId&&gs.description&&(
-                    <div className="flex justify-end">
-                      <Btn primary onClick={()=>{setGS({status:"제출됨"});showToast("성장평가가 제출되었습니다.");}}>✓ 성장평가 제출</Btn>
-                    </div>
-                  )}
-                  {isGSS&&(
-                    <div className="rounded-xl bg-slate-900/40 border border-slate-700/50 px-4 py-3 text-xs text-slate-400">
-                      <strong className="text-slate-300">{gs.optionTitle}</strong>
-                      {gs.description&&<p className="mt-1 italic whitespace-pre-wrap break-words">"{gs.description}"</p>}
-                    </div>
-                  )}
-                </div>
-              )}
+              {canEdit&&<p className="text-[11px] text-slate-500 mt-1">KPI와 함께 제출합니다. 항목을 고르고 성장 계획까지 적어야 제출할 수 있습니다.</p>}
             </div>
-          );
-        })()}
+            <div className={`text-[10px] font-semibold shrink-0 ${growthErrs.length?"text-amber-400":"text-green-400"}`}>{growthErrs.length?"작성 필요":"✓ 작성됨"}</div>
+          </div>
+          <div className="px-5 py-4 space-y-3">
+            {!canEdit?(<>
+              {gs.optionId&&<GrowthPlan gs={gs}/>}
+              {growthErrs.length>0&&<p className="rounded-xl border border-amber-700/50 bg-amber-900/20 px-4 py-3 text-xs text-amber-300 leading-relaxed">성장평가를 다 쓰지 않고 제출한 KPI입니다. {canWithdraw?"위의 '회수하기'를 누른 뒤 작성해서 다시 제출해 주세요.":"컨펌권자에게 반려를 요청한 뒤 작성해서 다시 제출해 주세요."}</p>}
+            </>):growthOptions.length===0?(
+              <p className="rounded-xl border border-amber-700/50 bg-amber-900/20 px-4 py-3 text-xs text-amber-300 leading-relaxed">관리자가 성장평가 항목을 아직 등록하지 않아 제출할 수 없습니다. 작성한 KPI는 임시저장해 두고, 항목이 등록된 뒤 새로고침(F5)해서 제출해 주세요.</p>
+            ):(<>
+              <div>
+                <label className="text-xs font-semibold text-slate-400 mb-1 block">항목 선택</label>
+                <select value={growthOptions.some(o=>o.id===gs.optionId)?gs.optionId:""}
+                  onChange={e=>{const opt=growthOptions.find(o=>o.id===e.target.value);setGS({optionId:e.target.value,optionTitle:opt?.title||""});}}
+                  className="h-10 w-full rounded-xl border border-slate-600 bg-slate-700 text-slate-100 px-3 text-sm focus:outline-none focus:border-indigo-500">
+                  <option value="">— 성장평가 항목을 선택하세요 —</option>
+                  {growthOptions.map(opt=><option key={opt.id} value={opt.id}>{opt.title}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="text-xs font-semibold text-slate-400 mb-1 block">성장 계획</label>
+                <textarea value={gs.description||""} rows={4} onChange={e=>setGS({description:e.target.value})}
+                  placeholder="본인의 성장 목표와 구체적인 실행 계획을 작성하세요."
+                  className="w-full rounded-xl border border-slate-600 bg-slate-700 text-slate-100 px-3 py-2.5 text-sm resize-y focus:outline-none focus:border-indigo-500"/>
+              </div>
+            </>)}
+          </div>
+        </div>
         {canEdit&&(
-          <div className="flex justify-end gap-2">
-            <Btn onClick={tempSave}>💾 임시저장</Btn>
-            <Btn primary onClick={submit}>제출하기 →</Btn>
+          <div className={`rounded-2xl border px-5 py-4 ${missing.length?"border-amber-700/50 bg-amber-900/10":"border-green-700/50 bg-green-900/20"}`}>
+            {missing.length?(<>
+              <div className="text-sm font-semibold text-amber-300">아직 제출할 수 없습니다. 아래 내용을 모두 채워 주세요.</div>
+              <ul className="mt-2 list-disc pl-5 space-y-0.5 text-xs text-slate-300">{missing.map(e=><li key={e}>{e}</li>)}</ul>
+            </>):<div className="text-sm font-semibold text-green-300">✓ 모두 작성했습니다. KPI와 성장평가가 함께 제출됩니다.</div>}
+            <div className="mt-4 flex justify-end gap-2">
+              <Btn onClick={tempSave}>💾 임시저장</Btn>
+              <Btn primary className={missing.length?"opacity-40":""} onClick={submit}>제출하기 →</Btn>
+            </div>
           </div>
         )}
       </div>
@@ -5148,7 +5210,7 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,setKpiApprov
 }
 
 
-function AchSelfDiagView({currentUser,kpiItems,achScores,setAchScores,kpiSelfText,setKpiSelfText,achProgress,setAchProgress,showToast,growthOptions,growthSelections,setGrowthSelections,kpiStructure}) {
+function AchSelfDiagView({currentUser,kpiItems,achScores,setAchScores,kpiSelfText,setKpiSelfText,achProgress,setAchProgress,showToast,growthSelections,setGrowthSelections,kpiStructure}) {
   const empNo=currentUser.empNo;
   const items=kpiItems[empNo]||[];
   const kpiGroups=getKpiGroups(kpiStructure);
@@ -5170,62 +5232,40 @@ function AchSelfDiagView({currentUser,kpiItems,achScores,setAchScores,kpiSelfTex
     showToast("업적 자기진단 및 성장평가 제출 완료!");
   };
 
-  const renderGrowthSection = () => {
-    const gs=growthSelections[empNo]||{};
-    const isGSSubmitted=gs.status==="제출됨"||gs.status==="완료";
-    const setGS=(patch)=>setGrowthSelections(prev=>({...prev,[empNo]:{...(prev[empNo]||{}), ...patch}}));
-    return (
-      <div className="rounded-2xl border border-indigo-700/40 bg-slate-800 p-5 shadow-xl mt-4">
-        <div className="flex items-center gap-2 mb-3">
-          <span className="text-lg">🌱</span>
-          <h3 className="text-sm font-bold text-slate-100">성장평가 <span className="text-xs text-indigo-400 ml-1">(가산점 : 5점)</span></h3>
-          {gs.status==="완료"&&<span className="ml-auto text-xs text-green-400">✓ 확인완료 {gs.score!=null?gs.score+"점":""}</span>}
-          {gs.status==="제출됨"&&<span className="ml-auto text-xs text-blue-400">제출됨 · 확인 대기</span>}
-        </div>
-        {growthOptions.length===0?<p className="text-xs text-slate-500">관리자가 항목을 설정 중입니다.</p>:(
-          <div className="space-y-3">
-            <select value={gs.optionId||""} disabled={isGSSubmitted}
-              onChange={e=>{const opt=growthOptions.find(o=>o.id===e.target.value);setGS({optionId:e.target.value,optionTitle:opt?.title||"",status:"작성중"});}}
-              className="h-9 w-full rounded-xl border border-slate-600 bg-slate-700 text-slate-100 px-3 text-sm focus:outline-none focus:border-indigo-500">
-              <option value="">— 항목 선택 —</option>
-              {growthOptions.map(opt=><option key={opt.id} value={opt.id}>{opt.title}</option>)}
-            </select>
-            {gs.optionId&&<textarea value={gs.description||""} disabled={isGSSubmitted} rows={3}
-              onChange={e=>setGS({description:e.target.value,status:"작성중"})} placeholder="성장 계획을 구체적으로 서술하세요."
-              className={"w-full rounded-xl border px-3 py-2 text-sm resize-none focus:outline-none "+(isGSSubmitted?"border-slate-600 bg-slate-700/50 text-slate-400 cursor-default":"border-slate-600 bg-slate-700 text-slate-100 focus:border-indigo-500")}/>}
-            {!isGSSubmitted&&gs.optionId&&gs.description&&(
-              <div className="flex justify-end">
-                <Btn primary onClick={()=>{setGS({status:"제출됨"});showToast("성장평가가 제출되었습니다.");}}>✓ 제출</Btn>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
-    );
-  };
-
+  // 제출한 뒤: 내가 제출한 KPI 자기진단과 성장평가를 그대로 보여준다 (평가자가 준 점수는 보여주지 않는다)
+  const myGs=growthSelections[empNo]||{};
   if(isDone) return (
-    <div className="flex flex-1 items-center justify-center p-12">
-      <div className="text-center max-w-md">
-        <div className="text-5xl mb-4">✅</div>
-        <h2 className="text-xl font-bold">업적 자기진단 완료</h2>
-        <p className="mt-2 text-sm text-slate-500">평가자 평가를 기다리고 있습니다.</p>
-        <div className="mt-4 rounded-xl bg-slate-900/40 border border-slate-700/50 p-4 text-left">
-          <div className="text-xs font-semibold text-slate-500 mb-3">자기진단 결과</div>
+    <div className="flex-1 overflow-y-auto bg-slate-800/60 p-6">
+      <div className="max-w-3xl mx-auto space-y-4">
+        <div className="py-2 text-center">
+          <div className="text-5xl mb-3">✅</div>
+          <h2 className="text-xl font-bold">업적 자기진단 완료</h2>
+          <p className="mt-2 text-sm text-slate-400">평가자 평가를 기다리고 있습니다. 아래는 내가 제출한 내용입니다.</p>
+        </div>
+        <div className="rounded-2xl border border-slate-700/50 bg-slate-800 p-5 shadow-xl">
+          <h3 className="text-base font-bold mb-1">KPI 자기진단</h3>
           {items.map(item=>{
             const s=achScores[SKA(empNo,"자기진단",empNo,item.id)];
             const txt=kpiSelfText[`${empNo}|${item.id}`]||"";
             return (
-              <div key={item.id} className="mb-3 pb-3 border-b border-slate-700/50 last:border-0">
-                <div className="flex justify-between mb-1">
-                  <span className="text-sm font-semibold text-slate-300 flex items-center gap-1.5 min-w-0"><KpiCatBadge cat={item.cat} groups={kpiGroups}/><span className="break-words">{item.title}</span></span>
-                  <span className="font-bold text-indigo-700">{s!=null?s:"—"}<span className="text-slate-400 text-xs">/{item.weight}</span></span>
+              <div key={item.id} className="py-3 border-b border-slate-700/50">
+                <div className="flex items-start justify-between gap-4">
+                  <span className="text-sm font-semibold text-slate-200 flex items-start gap-1.5 min-w-0"><KpiCatBadge cat={item.cat} groups={kpiGroups}/><span className="break-words">{item.title}</span></span>
+                  <span className="shrink-0 font-bold text-indigo-300">{s!=null?s:"—"}<span className="text-xs font-normal text-slate-400"> / {item.weight}점</span></span>
                 </div>
-                {txt&&<p className="text-xs text-slate-500 italic whitespace-pre-wrap break-words">"{txt}"</p>}
+                {item.desc&&<p className="mt-1 text-xs text-slate-400 whitespace-pre-wrap break-words">{item.desc}</p>}
+                {txt&&<div className="mt-2 rounded-xl bg-slate-900/40 px-3 py-2"><div className="text-[11px] font-semibold text-slate-400 mb-0.5">근거 서술</div><p className="text-xs text-slate-300 whitespace-pre-wrap break-words">{txt}</p></div>}
               </div>
             );
           })}
-          <div className="flex justify-between pt-1 font-bold"><span>합계</span><span className="text-indigo-700">{myTotal}/{totalMax}</span></div>
+          <div className="flex justify-between pt-3 font-bold"><span>합계</span><span className="text-indigo-300">{myTotal} / {totalMax}점</span></div>
+        </div>
+        <div className="rounded-2xl border border-indigo-700/40 bg-slate-800 p-5 shadow-xl">
+          <div className="flex items-center gap-2 mb-3 flex-wrap">
+            <h3 className="text-base font-bold">🌱 성장평가 <span className="text-xs font-normal text-indigo-400">(가산점 : 5점)</span></h3>
+            {myGs.optionId&&myGs.selfDiagStatus&&<span className={`ml-auto rounded-full px-3 py-1 text-xs font-bold ${myGs.selfDiagStatus==="완료"?"bg-green-900/40 text-green-400":"bg-red-900/40 text-red-400"}`}>본인진단 {myGs.selfDiagStatus==="완료"?"✓ 완료":"✕ 미완료"}</span>}
+          </div>
+          {myGs.optionId?<GrowthPlan gs={myGs}/>:<p className="text-sm text-slate-400">작성한 성장평가가 없습니다.</p>}
         </div>
       </div>
     </div>
@@ -5329,7 +5369,7 @@ function AchSelfDiagView({currentUser,kpiItems,achScores,setAchScores,kpiSelfTex
 }
 
 // ── 업적 평가자 뷰 (KPI 컨펌 + 업적 평가) ─────────────────────────────────────
-function AchPeerEvalView({currentUser,activeTargets,kpiItems,kpiApproval,setKpiApproval,kpiChain,achScores,setAchScores,achProgress,setAchProgress,achAssignments,showToast,kpiSelfText,growthOptions,growthSelections,setGrowthSelections,kpiStructure,viewOnly}) {
+function AchPeerEvalView({currentUser,activeTargets,kpiItems,kpiApproval,moveKpi,kpiChain,achScores,setAchScores,achProgress,setAchProgress,achAssignments,showToast,kpiSelfText,growthSelections,setGrowthSelections,kpiStructure,viewOnly}) {
   const [subTab,setSubTab]=useState("kpiConfirm");
   const [selectedId,setSelectedId]=useState("");
   const [rejectComment,setRejectComment]=useState("");
@@ -5381,24 +5421,18 @@ function AchPeerEvalView({currentUser,activeTargets,kpiItems,kpiApproval,setKpiA
   const isLocked=sel?.blockReason&&!isKpiTask;
   const [comment,setComment,keepComment]=useMyComment(sel?.id,sel?.row?.comments,currentUser.empNo,setAchProgress);
 
-  const confirmKpi=()=>{
-    const {targetEmpNo}=sel;
-    const appr=kpiApproval[targetEmpNo];
-    const nextIdx=getNextValidIdx(kpiChain,targetEmpNo,appr.currentStageIdx);
-    const isLast=nextIdx>=KPI_CONFIRM_STAGES.length;
-    setKpiApproval(p=>({...p,[targetEmpNo]:{...p[targetEmpNo],status:isLast?"확정":"제출됨",currentStageIdx:nextIdx,
-      history:[...(p[targetEmpNo]?.history||[]),{stageIdx:appr.currentStageIdx,actor:currentUser.empNo,action:"컨펌",comment:"",ts:new Date().toLocaleDateString()}]}}));
-    if(isLast){
-      setAchProgress(prev=>prev.map(r=>r.id===`${targetEmpNo}-업적-자기진단`?{...r,status:"대기중"}:r));
-      setGrowthSelections(prev=>{const gs=prev[targetEmpNo]||{};if(gs.optionId&&["제출됨","작성중"].includes(gs.status)) return {...prev,[targetEmpNo]:{...gs,status:"kpi확정"}};return prev;});
-    }
+  // 컨펌·반려는 바로 저장한다. 화면을 연 뒤에 피평가자가 회수했거나 다른 사람이 먼저 처리했으면 저장하지 않고 최신 내용으로 바꿔 보여준다
+  const confirmKpi=async()=>{
+    const {targetEmpNo}=sel, at=kpiApproval[targetEmpNo].currentStageIdx;
+    const nextIdx=getNextValidIdx(kpiChain,targetEmpNo,at), isLast=nextIdx>=KPI_CONFIRM_STAGES.length;
+    if(!(await moveKpi(targetEmpNo,{status:isLast?"확정":"제출됨",currentStageIdx:nextIdx},{stageIdx:at,action:"컨펌"}))) return;
+    if(isLast) setAchProgress(prev=>prev.map(r=>r.id===`${targetEmpNo}-업적-자기진단`?{...r,status:"대기중"}:r));   // 성장평가는 KPI 상태를 따르므로 따로 바꾸지 않는다
     showToast(`${getPerson(targetEmpNo).name}의 KPI를 컨펌했습니다.`);setSelectedId("");
   };
-  const rejectKpi=()=>{
+  const rejectKpi=async()=>{
     if(!rejectComment.trim()){showToast("반려 의견을 입력해야 합니다.");return;}
-    const {targetEmpNo}=sel;const appr=kpiApproval[targetEmpNo];
-    setKpiApproval(p=>({...p,[targetEmpNo]:{...p[targetEmpNo],status:"반려",currentStageIdx:0,
-      history:[...(p[targetEmpNo]?.history||[]),{stageIdx:appr.currentStageIdx,actor:currentUser.empNo,action:"반려",comment:rejectComment,ts:new Date().toLocaleDateString()}]}}));
+    const {targetEmpNo}=sel;
+    if(!(await moveKpi(targetEmpNo,{status:"반려",currentStageIdx:0},{stageIdx:kpiApproval[targetEmpNo].currentStageIdx,action:"반려",comment:rejectComment}))) return;
     showToast(`${getPerson(targetEmpNo).name}의 KPI를 반려했습니다.`);setShowRejectForm(false);setRejectComment("");setSelectedId("");
   };
   const submitAchEval=()=>{
@@ -5524,7 +5558,7 @@ function AchPeerEvalView({currentUser,activeTargets,kpiItems,kpiApproval,setKpiA
               <div className="rounded-2xl border border-slate-700/50 bg-slate-800 p-5 shadow-xl flex items-center justify-between">
                 <div><h2 className="text-xl font-bold">{target?.name} {isKpiTask?"KPI 컨펌":sel.stage}</h2><p className="text-xs text-slate-500 mt-1">{target?.dept} · {target?.title}</p>
                   {!isKpiTask&&<p className="text-xs text-violet-300 mt-1">{SELF_EVAL_NOTE}</p>}</div>
-                {isKpiTask&&<span className="rounded-full bg-amber-900/40 text-amber-400 px-3 py-1 text-xs font-semibold">KPI 컨펌 요청</span>}
+                {isKpiTask&&sel.stage&&<span className="rounded-full bg-amber-900/40 text-amber-400 px-3 py-1 text-xs font-semibold">KPI 컨펌 요청</span>}
               </div>
               {/* KPI 컨펌 진행현황 + 이력 (isKpiTask, items 위에 배치) */}
               {isKpiTask&&(()=>{
@@ -5569,7 +5603,7 @@ function AchPeerEvalView({currentUser,activeTargets,kpiItems,kpiApproval,setKpiA
                         {[...ki.history].reverse().map((h,i)=>(
                           <div key={i} className="px-5 py-3.5">
                             <div className="flex items-center gap-2 mb-1">
-                              <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${h.action==="반려"?"bg-red-900/40 text-red-400":"bg-blue-900/40 text-blue-400"}`}>{h.action}</span>
+                              <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${kpiLogStyle(h.action)}`}>{h.action}</span>
                               <div className="w-5 h-5 rounded-full bg-slate-600 flex items-center justify-center text-[10px] font-bold text-white">{getPerson(h.actor).name[0]}</div>
                               <span className="text-sm font-semibold text-slate-200">{getPerson(h.actor).name}</span>
                               <span className="text-xs text-slate-400">{getPerson(h.actor).title}</span>
@@ -5634,21 +5668,20 @@ function AchPeerEvalView({currentUser,activeTargets,kpiItems,kpiApproval,setKpiA
                 const myStageNow=getKpiConfirmStageForUser(kpiApproval,kpiChain,sel.targetEmpNo,currentUser.empNo);
                 return (
                   <>
-                    {/* 성장평가 계획 (KPI 컨펌 화면에서 확인) */}
-                    {(()=>{const gs=growthSelections[sel.targetEmpNo]||{};if(!gs.optionId) return null;return(
-                      <div className="rounded-2xl border border-indigo-700/40 bg-slate-800 p-5 shadow-xl">
-                        <div className="flex items-center gap-2 mb-3">
-                          <span>🌱</span><h3 className="text-sm font-bold text-slate-100">성장평가 계획 (KPI와 함께 검토)</h3>
-                          <span className={`ml-auto text-xs font-semibold px-2 py-0.5 rounded-full ${gs.status==="kpi확정"?"bg-green-900/40 text-green-400":gs.status==="제출됨"?"bg-blue-900/40 text-blue-400":"bg-slate-700/50 text-slate-400"}`}>{gs.status==="kpi확정"?"KPI 확정완료":gs.status||"미제출"}</span>
+                    {/* 성장평가 계획 — KPI와 함께 제출·확정된다 */}
+                    {(()=>{
+                      const gs=growthSelections[sel.targetEmpNo]||{}, lack=["제출됨","컨펌중","확정"].includes(kpiApprInfo.status)&&checkGrowth(gs).length>0;
+                      if(!gs.optionId&&!lack) return null;
+                      return (
+                        <div className="rounded-2xl border border-indigo-700/40 bg-slate-800 p-5 shadow-xl">
+                          <div className="flex items-center gap-2 mb-3"><span>🌱</span><h3 className="text-sm font-bold text-slate-100">성장평가 계획 (KPI와 함께 검토)</h3></div>
+                          {gs.optionId&&<GrowthPlan gs={gs}/>}
+                          {lack&&<p className="mt-3 rounded-xl border border-amber-700/50 bg-amber-900/20 px-4 py-3 text-xs text-amber-300">⚠ 성장평가를 다 쓰지 않고 제출한 KPI입니다.{myStageNow?" 작성하게 하려면 반려하세요.":""}</p>}
+                          <p className="mt-2 text-[10px] text-slate-400">※ KPI 최종 확정 시 성장평가 계획도 함께 확정됩니다.</p>
                         </div>
-                        <div className="rounded-xl bg-slate-700/50 border border-slate-600/70 p-4">
-                          <div className="text-xs font-semibold text-slate-400 mb-1">선택 항목</div>
-                          <div className="font-semibold text-slate-200 mb-2">{gs.optionTitle}</div>
-                          {gs.description&&<><div className="text-xs font-semibold text-slate-400 mb-1">성장 계획</div><p className="text-sm text-slate-300 whitespace-pre-wrap break-words">{gs.description}</p></>}
-                        </div>
-                        <p className="mt-2 text-[10px] text-slate-400">※ KPI 최종 확정 시 성장평가 계획도 함께 확정됩니다.</p>
-                      </div>
-                    );})()}
+                      );
+                    })()}
+                    {isKpiWithdrawn(kpiApprInfo)&&<div className="rounded-2xl border border-slate-600/70 bg-slate-800 px-5 py-4 text-xs text-slate-300">↩ {target?.name}님이 제출한 KPI를 회수해서 고치고 있습니다. 다시 제출하면 컨펌할 수 있습니다.</div>}
                     {/* 반려/컨펌 버튼 (내 차례일 때만) */}
                     {myStageNow&&(
                       <div className="rounded-2xl border border-slate-600/70 bg-slate-800 p-5 shadow-xl">
@@ -5782,6 +5815,8 @@ function App() {
   const [kpiStructure,setKpiStructure] = useState(null); // 관리자 'KPI 구성 설정' (settings.hr_kpi_structure). null = 기본값(연계 70점·3개 + 핵심 30점·1개)
   const [contributions,setContributions] = useState({});
   const [kpiApproval,setKpiApproval] = useState(()=>initKpiApproval());
+  const [kpiBusy,setKpiBusy] = useState(false); // KPI 제출·회수·컨펌·반려를 서버에 저장하는 중
+  const kpiLock = React.useRef(false);              // 버튼을 빠르게 두 번 눌러도 한 번만 처리한다 (화면이 다시 그려지기 전에도 막힘)
   const [kpiChain,setKpiChain] = useState(()=>initKpiChain());
   const [kpiSelfText,setKpiSelfText] = useState({});
   const [achScores,setAchScores] = useState({});
@@ -5948,6 +5983,37 @@ function App() {
   const kpiApprovalView = useMemo(()=>viewKpiApproval(kpiApproval,kpiChain,activeTargets),[kpiApproval,kpiChain,allPeople]);
   const editProgress = fn=>setProgressRows(prev=>editWithMissingRows(prev,activeTargets,compRowsOf,fn));
   const editAchProgress = fn=>setAchProgress(prev=>editWithMissingRows(prev,activeTargets,achRowsOf,fn));
+
+  // KPI 제출·회수·컨펌·반려. 상대방이 먼저 처리한 것을 덮어쓰지 않도록, 자동저장에 맡기지 않고 서버의 지금 상태를 확인하면서 바로 저장한다.
+  // to = 바꿀 상태, log = 이력에 남길 내용, items = 함께 저장할 KPI 항목(제출할 때만). 저장했으면 true
+  const moveKpi = async (empNo,to,log,items) => {
+    if (kpiLock.current) return false;
+    const cur = kpiApproval[empNo]||{status:"대기중",currentStageIdx:0,history:[]};
+    const next = {...cur,...to,history:[...(cur.history||[]),{actor:currentUser.empNo,comment:"",ts:new Date().toLocaleDateString(),...log}]};
+    kpiLock.current = true; setKpiBusy(true);
+    try {
+      if (await window.FS.swap("kpi",["kpiApproval",empNo],[{path:["kpiApproval",empNo],value:next},...(items?[{path:["kpiItems",empNo],value:items}]:[])])) {
+        setKpiApproval(p=>({...p,[empNo]:next}));
+        if (items) setKpiItems(p=>({...p,[empNo]:items}));
+        return true;
+      }
+      // 화면을 열어 둔 사이에 상태가 바뀌었다. 제출하려던 내용은 화면에 그대로 두고, 그 밖에는 최신 내용으로 바꿔서 보여준다
+      const [kpi,growth] = await Promise.all([window.FS.peek("kpi",["kpiApproval","kpiItems"]),window.FS.peek("growth",["growthSelections"])]);
+      const last = ((kpi.kpiApproval||{})[empNo]?.history||[]).slice(-1)[0]||{}, other = last.actor&&last.actor!==currentUser.empNo;
+      window.alert(`화면을 열어 둔 사이에 ${other?getPerson(last.actor).name+"님이":"다른 창에서"} KPI를 ${other&&last.action==="제출"?"다시 제출":last.action||"변경"}했습니다.\n방금 누른 '${log.action}' 처리는 저장하지 않았습니다.\n\n`
+        +(items?"필요한 내용은 복사해 두고 새로고침(F5)해 주세요.":"최신 내용으로 바꿔 놓았으니 다시 확인해 주세요."));
+      const take = (doc,field,srv,set) => {
+        const v = (srv[field]||{})[empNo];
+        window.FS.adopt(doc,[field,empNo],v);
+        set(p=>{ const n={...p,[empNo]:v}; if (v===undefined) delete n[empNo]; return n; });
+      };
+      if (!items) { take("kpi","kpiApproval",kpi,setKpiApproval); take("kpi","kpiItems",kpi,setKpiItems); take("growth","growthSelections",growth,setGrowthSelections); }
+    } catch(e) {
+      console.warn("KPI 상태 저장 오류:",e);
+      if (!(e&&e.refused)) window.alert("서버에 저장하지 못했습니다.\n인터넷 연결을 확인한 뒤 다시 눌러 주세요.");   // 시즌이 마감·변경된 경우(refused)는 따로 알린다
+    } finally { kpiLock.current = false; setKpiBusy(false); }
+    return false;
+  };
 
   // 비밀번호 초기화
   const resetPassword = (empNo) => {
@@ -6309,7 +6375,7 @@ function App() {
             essayAnswers={essayAnswers}
             growthOptions={growthOptions} setGrowthOptions={setGrowthOptions}
             growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
-            kpiStructure={kpiStructure} setKpiStructure={setKpiStructure} setKpiApproval={setKpiApproval}
+            kpiStructure={kpiStructure} setKpiStructure={setKpiStructure} moveKpi={moveKpi}
             contributions={contributions} setContributions={setContributions}/>
         : evalType==="업적"
           ? (() => {
@@ -6319,26 +6385,25 @@ function App() {
               // 피평가자 탭 (본인이 피평가자인 경우)
               if(evalTab==="selfDiag"&&showSelfDiagTab){
                 if(!kpiConfirmed){
-                  return <fieldset disabled={viewOnly} className="contents"><KpiSetupView currentUser={currentUser} kpiItems={kpiItems} setKpiItems={setKpiItems}
-                    kpiApproval={kpiApprovalView} setKpiApproval={setKpiApproval} kpiChain={kpiChain} showToast={showToast}
+                  // 제출·회수·반려로 이력이 늘어날 때마다 화면을 저장된 내용으로 새로 만든다 (key)
+                  return <fieldset disabled={viewOnly||kpiBusy} className="contents"><KpiSetupView key={(kpiApproval[currentUser.empNo]?.history||[]).length} currentUser={currentUser} kpiItems={kpiItems} setKpiItems={setKpiItems}
+                    kpiApproval={kpiApprovalView} moveKpi={moveKpi} kpiChain={kpiChain} showToast={showToast}
                     growthOptions={growthOptions} growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
                     kpiStructure={kpiStructure}/></fieldset>;
                 }
                 return <fieldset disabled={viewOnly} className="contents"><AchSelfDiagView currentUser={currentUser} kpiItems={kpiItems}
                   achScores={achScores} setAchScores={setAchScores} kpiSelfText={kpiSelfText} setKpiSelfText={setKpiSelfText}
                   achProgress={achProgressFull} setAchProgress={editAchProgress} showToast={showToast}
-                  growthOptions={growthOptions} growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
-            kpiStructure={kpiStructure}
-            contributions={contributions} setContributions={setContributions}/></fieldset>;
+                  growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
+                  kpiStructure={kpiStructure}/></fieldset>;
               }
               // 타인평가 탭
               return <AchPeerEvalView currentUser={currentUser} activeTargets={activeTargets} kpiItems={kpiItems}
-                kpiApproval={kpiApprovalView} setKpiApproval={setKpiApproval} kpiChain={kpiChain}
+                kpiApproval={kpiApprovalView} moveKpi={moveKpi} kpiChain={kpiChain}
                 achScores={achScores} setAchScores={setAchScores} achProgress={achProgressFull} setAchProgress={editAchProgress}
                 achAssignments={achAssignments} showToast={showToast} kpiSelfText={kpiSelfText}
-                growthOptions={growthOptions} growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
-            kpiStructure={kpiStructure} viewOnly={viewOnly}
-            contributions={contributions} setContributions={setContributions}/>;
+                growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
+                kpiStructure={kpiStructure} viewOnly={viewOnly||kpiBusy}/>;
             })()
           : evalTab==="selfDiag"&&showSelfDiagTab
           ? <fieldset disabled={viewOnly} className="contents"><SelfDiagView currentUser={currentUser} progressRows={progressFull} setProgressRows={editProgress}
