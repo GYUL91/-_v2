@@ -617,12 +617,44 @@ function getEvaluators(assignments,t,s) {
   return Array.isArray(v)?v.filter(x=>x&&x!==NONE):(v&&v!==NONE?[v]:[]);
 }
 function hasEvaluator(assignments,t,s) { return getEvaluators(assignments,t,s).length>0; }
+// ── 퇴사자는 평가자·KPI 컨펌자에서 자동으로 빠진다 ──
+// 저장된 매칭(assignments·achAssignments·kpiChain)은 그대로 두고, App 에서 퇴사자를 뺀 사본(…Eff)을 만들어 화면·계산·동시저장 병합에 쓴다.
+// 그래서 다시 '재직'으로 바꾸면 원래 매칭대로 돌아온다. 매칭을 고치는 칸·저장·시즌 보관에는 원래 값을 쓴다.
+// 퇴사 전에 이미 제출한 평가는 completedBy 에 남아 점수에 들어간다 (관리자가 진행현황의 '평가해제'로 뺄 수 있다).
+function goneOf(people) { return new Set((people||[]).filter(p=>p.empStatus==="퇴사").map(p=>p.empNo)); }
+function dropGone(v,gone) { return Array.isArray(v) ? v.filter(e=>!gone.has(e)) : gone.has(v) ? [] : v; }
+function assignmentsWithoutGone(assignments,gone) {
+  if (!gone.size) return assignments;
+  return (assignments||[]).map(a=>{ const o={...a}; Object.keys(a).forEach(k=>{ if (k!=="targetEmpNo") o[k]=dropGone(a[k],gone); }); return o; });
+}
+function chainWithoutGone(chain,gone) {
+  if (!gone.size) return chain;
+  const out={};
+  Object.keys(chain||{}).forEach(no=>{ const st=chain[no]||{}, o={}; Object.keys(st).forEach(s=>{ o[s]=dropGone(st[s],gone); }); out[no]=o; });
+  return out;
+}
+// 관리자 화면에서 이름 옆에 퇴사 표시
+function evLabel(empNo) { const p=getPerson(empNo); return p.name+(p.empStatus==="퇴사"?"(퇴사)":""); }
+// 배정된 평가자 중 제출한 비율 (배정에서 빠진 사람의 제출은 세지 않는다 — 100%를 넘지 않게)
+function doneShare(cb,req) { return req.length ? Math.round((cb||[]).filter(e=>req.includes(e)).length/req.length*100) : 0; }
+// 화면용: 배정된 평가자(퇴사자를 뺀 지금 배정)가 모두 제출했는데 저장된 상태가 아직 '완료'가 아닌 행은 완료로 본다
+// (퇴사자 등 빠진 평가자를 기다리던 행). 저장된 값은 바꾸지 않는다
+function settleRows(rows,assignments,selfStage) {
+  let changed=false;
+  const out=rows.map(r=>{
+    if (r.stage===selfStage||r.status==="완료") return r;
+    const req=getEvaluators(assignments,r.targetEmpNo,r.stage), cb=r.completedBy||[];
+    if (!req.length||!req.every(e=>cb.includes(e))) return r;
+    changed=true; return {...r,status:"완료",progress:100};
+  });
+  return changed?out:rows;
+}
 // 동시 제출로 완료자(completedBy)가 합쳐진 행의 상태·진행률을 제출 로직과 같은 규칙으로 다시 계산 (FS 병합 저장에서 사용)
 function fixMergedProgressRow(row,req,selfStage) {
   if (!row||row.stage===selfStage||!req.length) return row;
   const cb = row.completedBy||[];
   if (req.every(e=>cb.includes(e))) return {...row,status:"완료",progress:100};
-  if (cb.length) return {...row,status:"작성중",progress:Math.round(cb.length/req.length*100)};
+  if (cb.length) return {...row,status:"작성중",progress:doneShare(cb,req)};
   return row;
 }
 // 본인진단을 제출하면 동료·1차·2차·3차 평가자가 모두 바로 평가할 수 있다 (서로의 제출을 기다리지 않고, KPI 확정 여부와도 관계없다)
@@ -631,7 +663,7 @@ function isUnlocked(assignments,progressRows,t,s) {
 }
 function getEffectiveStatus(assignments,progressRows,row) {
   if (row.stage==="본인진단") return row.status;
-  if (!hasEvaluator(assignments,row.targetEmpNo,row.stage)) return "해당없음";
+  if (!hasEvaluator(assignments,row.targetEmpNo,row.stage)) return (row.completedBy||[]).length?row.status:"해당없음";   // 평가자가 모두 빠졌어도(퇴사 등) 이미 낸 평가가 있으면 그 상태
   if (!isUnlocked(assignments,progressRows,row.targetEmpNo,row.stage)) return "권한대기";
   return row.status==="권한대기"?"대기중":row.status;
 }
@@ -820,7 +852,7 @@ function getAchEffectiveStatus(achAsgn,achProg,kpiApproval,row){
     if(!isKpiConfirmed(kpiApproval,row.targetEmpNo)) return "KPI미확정";
     return row.status;
   }
-  if(!getAchEvaluators(achAsgn,row.targetEmpNo,row.stage).length) return "해당없음";
+  if(!getAchEvaluators(achAsgn,row.targetEmpNo,row.stage).length) return (row.completedBy||[]).length?row.status:"해당없음";   // 평가자가 모두 빠졌어도(퇴사 등) 이미 낸 평가가 있으면 그 상태
   if(!isAchUnlocked(achProg,kpiApproval,row.targetEmpNo)) return "권한대기";
   return row.status==="권한대기"?"대기중":row.status;
 }
@@ -1421,6 +1453,8 @@ function MatchHint({weight,hasEv}) {
 function MultiEvaluatorSelect({value=[],onChange,excludeEmpNo,pool}) {
   const [open,setOpen] = useState(false);
   const people = pool || _people.filter(p=>p.empStatus==="재직");
+  // 목록(재직자)에 없는데 지정돼 있는 사람(퇴사자) — 평가에서는 자동으로 빠지지만, 여기서 보이고 뺄 수 있게 한다
+  const extra = value.filter(n=>n&&n!==NONE&&n!==excludeEmpNo&&!people.some(p=>p.empNo===n));
   const toggle = empNo => {
     if (empNo===NONE){onChange([]);return;}
     const next = value.includes(empNo)?value.filter(v=>v!==empNo):[...value,empNo];
@@ -1430,7 +1464,7 @@ function MultiEvaluatorSelect({value=[],onChange,excludeEmpNo,pool}) {
     <div className="relative">
       <button type="button" onClick={()=>setOpen(o=>!o)}
         className="flex h-8 w-full items-center justify-between rounded-lg border border-slate-600 bg-slate-800 px-2 text-xs text-slate-300 hover:border-slate-300">
-        <span className="truncate max-w-[140px]">{value.length?value.map(n=>getPerson(n).name).join(", "):"없음"}</span>
+        <span className="truncate max-w-[140px]">{value.length?value.map(evLabel).join(", "):"없음"}</span>
         <span className="ml-1 text-slate-400 shrink-0">▾</span>
       </button>
       {open&&(
@@ -1439,6 +1473,12 @@ function MultiEvaluatorSelect({value=[],onChange,excludeEmpNo,pool}) {
             <input type="checkbox" checked={value.length===0} onChange={()=>toggle(NONE)}/> 없음
           </label>
           <hr className="my-1 border-slate-700/50"/>
+          {extra.map(n=>(
+            <label key={n} className="flex cursor-pointer items-center gap-2 rounded-xl px-2 py-1.5 text-xs text-amber-400 hover:bg-slate-700">
+              <input type="checkbox" checked onChange={()=>toggle(n)}/>
+              <span>{n} · {getPerson(n).name} · {getPerson(n).empStatus==="퇴사"?"퇴사 — 평가에서 자동으로 빠짐":"명단에 없음"}</span>
+            </label>
+          ))}
           {people.filter(p=>p.empNo!==excludeEmpNo).map(p=>(
             <label key={p.empNo} className="flex cursor-pointer items-center gap-2 rounded-xl px-2 py-1.5 text-xs hover:bg-slate-700">
               <input type="checkbox" checked={value.includes(p.empNo)} onChange={()=>toggle(p.empNo)}/>
@@ -1710,7 +1750,7 @@ function EvalForm({targetEmpNo,stage,evaluatorEmpNo,competencies,scores,setScore
   const selfDone = getRow(progressRows,targetEmpNo,"본인진단")?.status==="완료";
   const selfScoreOf = (title,q) => selfDone ? scores[SK(targetEmpNo,"본인진단",targetEmpNo,title,q)] : null;
   const completedCount = (stageRow?.completedBy||[]).length;
-  const requiredCount = isSelfDiag ? 1 : getEvaluators(assignments,targetEmpNo,stage).length;
+  const requiredCount = isSelfDiag ? 1 : new Set([...getEvaluators(assignments,targetEmpNo,stage),...(stageRow?.completedBy||[])]).size;   // 배정에서 빠졌지만(퇴사 등) 이미 낸 사람도 센다
 
   return (
     <div className="max-w-3xl mx-auto space-y-4">
@@ -2166,13 +2206,15 @@ function SelfDiagView({currentUser,progressRows,setProgressRows,leaderCompetenci
 }
 
 // ── 타인평가 뷰 (req 5 포함) ──────────────────────────────────────────────────
-function PeerEvalView({currentUser,assignments,progressRows,setProgressRows,leaderCompetencies,memberCompetencies,scores,setScores,essayAnswers,setEssayAnswers,showToast,viewOnly}) {
+function PeerEvalView({currentUser,activeTargets,assignments,progressRows,setProgressRows,leaderCompetencies,memberCompetencies,scores,setScores,essayAnswers,setEssayAnswers,showToast,viewOnly}) {
   const [selectedId,setSelectedId] = useState("");
   const [search,setSearch] = useState("");
 
-  // 내가 평가자로 배정된 모든 행 (unlock 여부, 완료 여부 관계없이)
+  // 내가 평가자로 배정된 모든 행 (unlock 여부, 완료 여부 관계없이). 퇴사자는 관리자 화면처럼 빼고 보여 준다 (이미 한 평가는 지우지 않으므로 재직으로 바꾸면 다시 나온다)
+  const activeNos = new Set(activeTargets.map(t=>t.empNo));
   const allAssigned = progressRows.filter(r=>
     r.stage!=="본인진단"&&
+    activeNos.has(r.targetEmpNo)&&
     getEvaluators(assignments,r.targetEmpNo,r.stage).includes(currentUser.empNo)
   );
   // 완료된 행
@@ -2247,7 +2289,7 @@ function PeerEvalView({currentUser,assignments,progressRows,setProgressRows,lead
       const completedBy = Array.from(new Set([...(r.completedBy||[]),currentUser.empNo]));
       const done = req.every(e=>completedBy.includes(e));
       const comments = {...(r.comments||{}),[currentUser.empNo]:comment};
-      return {...r,status:done?"완료":"작성중",progress:done?100:Math.round((completedBy.length/req.length)*100),avg:+avg.toFixed(1),comment,completedBy,comments};
+      return {...r,status:done?"완료":"작성중",progress:done?100:doneShare(completedBy,req),avg:+avg.toFixed(1),comment,completedBy,comments};
     }));
     showToast(`${target.name} ${sel.stage} 제출 완료!`);
   };
@@ -3087,6 +3129,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
   weights,setWeights,seasons,currentSeasonId,adminViewSeasonId,setAdminViewSeasonId,seasonArchive,closeSeason,startNewSeason,reopenSeason,deleteSeason,exportSettings,importSettings,
   evalType,setEvalType,kpiChain,setKpiChain,kpiApproval,kpiItems,achProgress,setAchProgress,achScores,achWeights,setAchWeights,
   achAssignments,setAchAssignments,finalWeights,setFinalWeights,essayAnswers,
+  gone,assignmentsEff,achAssignmentsEff,kpiChainEff,   // 퇴사자를 뺀 매칭 (진행현황·결과용). 매칭을 고치는 칸과 저장에는 위의 원래 값을 쓴다
   growthOptions,setGrowthOptions,growthSelections,setGrowthSelections,
   kpiStructure,setKpiStructure,moveKpi,contributions,setContributions}) {
 
@@ -3200,7 +3243,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
   };
   const getPersonWeightSum = t => STAGES.reduce((a,s)=>a+(Number(getDPW(t)[s])||0),0);
   // 역량 결과 화면·산식 엑셀·CSV가 같은 자료를 쓴다. 지난 시즌을 조회 중이면 그 시즌에 보관한 자료 (보관 자료가 없으면 빈 결과. 현재 시즌 자료를 대신 보여주지 않는다)
-  const compNow = {activeTargets,progressRows,assignments,scores,leaderCompetencies,memberCompetencies,weights};
+  const compNow = {activeTargets,progressRows,assignments:assignmentsEff,scores,leaderCompetencies,memberCompetencies,weights};
   const isPastView = adminViewSeasonId!==currentSeasonId, viewArchive = seasonArchive[adminViewSeasonId];
   const isEmpty = o => !Object.keys(o||{}).length;
   const fromArchive = isPastView||(isEmpty(scores)&&!!viewArchive&&!isEmpty(viewArchive.scores));   // 뒤: 새 시즌을 삭제해 이전 시즌으로 돌아온 상태 (평가 내용은 보관 자료에만 있다)
@@ -3292,7 +3335,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
       message:`이미 역량평가를 한 사람의 직위가 바뀝니다.\n${moved.map(p=>`· ${p.name}: ${p.title} → ${changes[p.empNo].title}`).join("\n")}\n\n본부장·팀장과 그 외 직위는 역량평가 문항이 다릅니다. 저장하면 지금까지 한 평가가 결과에서 빠지고, 진행현황에서 평가를 해제해 새 문항으로 다시 평가해야 합니다.\n점수는 지워지지 않으며, 직위를 되돌리면 다시 나옵니다.\n\n지금 결과를 그대로 두려면 취소하고 새 시즌을 시작한 뒤에 바꿔 주세요. 그래도 저장하시겠습니까?`});
   };
 
-  // ── 역량 진행 행: 재직자만 (req 1). 실제 저장된 assignments 기준 ──
+  // ── 역량 진행 행: 재직자만 (req 1). 지금 시즌은 퇴사자를 뺀 매칭(assignmentsEff), 지난 시즌은 보관된 매칭 기준 ──
   const rowsOf = ({activeTargets,progressRows,assignments}) => progressRows
     .filter(r=>activeTargets.some(t=>t.empNo===r.targetEmpNo))
     .map(r=>({
@@ -3515,7 +3558,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                                 <td className="px-4 py-3 font-medium">{t.name}</td>
                                 <td className="px-4 py-3 text-xs text-slate-500">{t.dept}·{t.title}</td>
                                 <td className="px-4 py-3"><span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${appr.status==="확정"?"bg-green-900/40 text-green-400":appr.status==="반려"?"bg-red-900/40 text-red-400":appr.status==="대기중"?"bg-slate-700/50 text-slate-400":"bg-blue-900/40 text-blue-400"}`}>{appr.status}</span></td>
-                                <td className="px-4 py-3 text-xs text-slate-500">{appr.status==="확정"?"완료":KPI_CONFIRM_STAGES[getNextValidIdx(kpiChain,t.empNo,appr.currentStageIdx-1)]
+                                <td className="px-4 py-3 text-xs text-slate-500">{appr.status==="확정"?"완료":KPI_CONFIRM_STAGES[getNextValidIdx(kpiChainEff,t.empNo,appr.currentStageIdx-1)]
                                   ||<span className="rounded-full bg-amber-900/40 px-2 py-0.5 text-[11px] font-semibold text-amber-400 whitespace-nowrap" title="'KPI 컨펌체인' 탭에서 컨펌자를 지정하고 저장해야 컨펌을 진행할 수 있습니다.">컨펌자 없음</span>}</td>
                                 <td className="px-4 py-3 text-xs">{items2.length}개</td>
                                 <td className="px-4 py-3 text-xs">{items2.reduce((a,i)=>a+(Number(i.weight)||0),0)}점</td>
@@ -3550,8 +3593,8 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                     .filter(r=>activeEmpNos2.has(r.targetEmpNo))
                     .map(r=>({
                       ...r, target:getPerson(r.targetEmpNo),
-                      evaluatorNos: r.stage==="자기진단"?[r.targetEmpNo]:getAchEvaluators(achAssignments,r.targetEmpNo,r.stage),
-                      status: getAchEffectiveStatus(achAssignments,achProgress,kpiApproval,r),
+                      evaluatorNos: r.stage==="자기진단"?[r.targetEmpNo]:getAchEvaluators(achAssignmentsEff,r.targetEmpNo,r.stage),
+                      status: getAchEffectiveStatus(achAssignmentsEff,achProgress,kpiApproval,r),
                       unlocked: r.stage==="자기진단"?isKpiConfirmed(kpiApproval,r.targetEmpNo):isAchUnlocked(achProgress,kpiApproval,r.targetEmpNo),
                     }));
                   const achCompleted=allAchRows.filter(r=>r.status==="완료").length;
@@ -3597,7 +3640,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                                       (r.completedBy||[]).map(evNo=>{
                                         let total=null;
                                         if(items2.length){let t=0,ok=true;for(const it of items2){const v=achScores[SKA(r.target.empNo,r.stage,evNo,it.id)];if(v==null){ok=false;break;}t+=v;}total=ok?t:null;}
-                                        return <div key={evNo} className="text-slate-600">{getPerson(evNo).name}{total!==null?<span className="ml-1 font-semibold text-slate-200">({total}점)</span>:<span className="text-slate-400"> (-)</span>}</div>;
+                                        return <div key={evNo} className="text-slate-600">{evLabel(evNo)}{total!==null?<span className="ml-1 font-semibold text-slate-200">({total}점)</span>:<span className="text-slate-400"> (-)</span>}</div>;
                                       })
                                     }
                                   </td>
@@ -3605,7 +3648,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                                     {(r.completedBy||[]).length>0?(
                                       <div className="flex flex-col gap-1">
                                         {(r.completedBy||[]).map(evNo=>{
-                                          const evName=getPerson(evNo).name;
+                                          const evName=evLabel(evNo);
                                           return (
                                             <button key={evNo}
                                               onClick={()=>{
@@ -3616,9 +3659,10 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                                                     setAchProgress(prev=>prev.map(row=>{
                                                       if (row.id!==r.id) return row;
                                                       const newCompletedBy=(row.completedBy||[]).filter(e=>e!==evNo);
-                                                      const req=getAchEvaluators(achAssignments,row.targetEmpNo,row.stage);
-                                                      const newStatus=newCompletedBy.length===0?'권한대기':'작성중';
-                                                      const newProgress=req.length?Math.round(newCompletedBy.length/req.length*100):0;
+                                                      const req=getAchEvaluators(achAssignmentsEff,row.targetEmpNo,row.stage);
+                                                      const allDone=req.length>0&&req.every(e=>newCompletedBy.includes(e));   // 퇴사자 평가를 해제해도 남은 평가자가 모두 냈으면 완료
+                                                      const newStatus=allDone?'완료':newCompletedBy.length===0?'권한대기':'작성중';
+                                                      const newProgress=allDone?100:doneShare(newCompletedBy,req);
                                                       return {...row,completedBy:newCompletedBy,status:newStatus,progress:newProgress};
                                                     }));
                                                     showToast(`${evName}의 ${r.target.name} 업적 ${r.stage} 평가가 해제되었습니다.`);
@@ -3789,7 +3833,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                                         <input type="number" min={0} max={100} value={getDAW(t)[stage]??0} onChange={e=>updateDAW(t,stage,e.target.value)} className="h-7 w-14 rounded-lg border border-slate-600 bg-white text-slate-900 text-center text-xs font-bold focus:outline-none"/>
                                         <span className="text-slate-400 text-xs">%</span>
                                       </div>
-                                      <MatchHint weight={getDAW(t)[stage]} hasEv={hasEvaluator(achAssignments,t.empNo,stage)}/>
+                                      <MatchHint weight={getDAW(t)[stage]} hasEv={hasEvaluator(achAssignmentsEff,t.empNo,stage)}/>
                                     </td>
                                   ))}
                                   <td className="px-3 py-3 text-center font-bold">
@@ -3871,7 +3915,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                   );
                 })()}
                 {achAdminTab==="achResults"&&(()=>{
-                  const K=buildKindScores("ach",{activeTargets,achScores,achProgress,achAssignments,kpiItems,achWeights});
+                  const K=buildKindScores("ach",{activeTargets,achScores,achProgress,achAssignments:achAssignmentsEff,kpiItems,achWeights});
                   const stageNames=["자기진단",...ACH_EVAL_STAGES], th="px-3 py-2 font-semibold whitespace-nowrap", line=" border-l border-slate-700/60";
                   return (
                   <div className="max-w-6xl mx-auto space-y-4">
@@ -4011,7 +4055,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                               const evStage=r.stage==="본인진단"?"본인진단":r.stage;
                               const evTarget=r.stage==="본인진단"?r.targetEmpNo:r.targetEmpNo;
                               const total=getEvTotalScore(scores,evTarget,evStage,evNo,evComps);
-                              return <div key={evNo} className="text-slate-600">{getPerson(evNo).name}{total!==null?<span className="ml-1 font-semibold text-slate-200">({total}점)</span>:<span className="text-slate-400"> (-)</span>}</div>;
+                              return <div key={evNo} className="text-slate-600">{evLabel(evNo)}{total!==null?<span className="ml-1 font-semibold text-slate-200">({total}점)</span>:<span className="text-slate-400"> (-)</span>}</div>;
                             })
                           }
                         </td>
@@ -4019,7 +4063,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                           {(r.completedBy||[]).length>0?(
                             <div className="flex flex-col gap-1">
                               {(r.completedBy||[]).map(evNo=>{
-                                const evName=getPerson(evNo).name;
+                                const evName=evLabel(evNo);
                                 return (
                                   <button key={evNo}
                                     onClick={()=>{
@@ -4030,9 +4074,10 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                                           setProgressRows(prev=>prev.map(row=>{
                                             if (row.id!==r.id) return row;
                                             const newCompletedBy=(row.completedBy||[]).filter(e=>e!==evNo);
-                                            const req=getEvaluators(assignments,row.targetEmpNo,row.stage);
-                                            const newStatus=newCompletedBy.length===0?'대기중':'작성중';
-                                            const newProgress=req.length?Math.round(newCompletedBy.length/req.length*100):0;
+                                            const req=getEvaluators(assignmentsEff,row.targetEmpNo,row.stage);
+                                            const allDone=req.length>0&&req.every(e=>newCompletedBy.includes(e));   // 퇴사자 평가를 해제해도 남은 평가자가 모두 냈으면 완료
+                                            const newStatus=allDone?'완료':newCompletedBy.length===0?'대기중':'작성중';
+                                            const newProgress=allDone?100:doneShare(newCompletedBy,req);
                                             return {...row,completedBy:newCompletedBy,status:newStatus,progress:newProgress};
                                           }));
                                           showToast(`${evName}의 ${r.target.name} ${r.stage} 평가가 해제되었습니다.`);
@@ -4112,7 +4157,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                                   className="h-7 w-14 rounded-lg border border-slate-600 bg-white text-slate-900 text-center text-xs font-bold focus:outline-none focus:border-indigo-500"/>
                                 <span className="text-slate-400 text-xs">%</span>
                               </div>
-                              <MatchHint weight={getDPW(t)[stage]} hasEv={hasEvaluator(draftAssignments,t.empNo,stage)}/>
+                              <MatchHint weight={getDPW(t)[stage]} hasEv={getEvaluators(draftAssignments,t.empNo,stage).some(e=>!gone.has(e))}/>
                             </td>
                           ))}
                           {/* 합계 */}
@@ -4583,9 +4628,9 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
         )}
         {evalType==="공통"&&tab==="finalResults"&&(
           <FinalResultsDashboard activeTargets={activeTargets} finalWeights={finalWeights}
-            scores={scores} progressRows={progressRows} assignments={assignments}
+            scores={scores} progressRows={progressRows} assignments={assignmentsEff}
             leaderCompetencies={leaderCompetencies} memberCompetencies={memberCompetencies}
-            weights={weights} achScores={achScores} achProgress={achProgress} achAssignments={achAssignments}
+            weights={weights} achScores={achScores} achProgress={achProgress} achAssignments={achAssignmentsEff}
             kpiItems={kpiItems} achWeights={achWeights}
             growthSelections={growthSelections} contributions={contributions} seasonName={seasonNameOf(currentSeasonId)}/>
         )}
@@ -5377,8 +5422,9 @@ function AchPeerEvalView({currentUser,activeTargets,kpiItems,kpiApproval,moveKpi
   const [achSearch,setAchSearch]=useState("");
   const kpiGroups=getKpiGroups(kpiStructure);
 
-  // 피평가자 명단: 처음 등록된 직원 + '임직원 관리'에서 나중에 추가한 재직자
-  const targets=[...TARGETS,...activeTargets.filter(p=>!TARGETS.some(t=>t.empNo===p.empNo))];
+  // 피평가자 명단: 처음 등록된 직원 + '임직원 관리'에서 나중에 추가한 직원 중 재직자만.
+  // 퇴사자는 관리자 화면처럼 뺀다 (이미 한 컨펌·평가는 지우지 않으므로 재직으로 바꾸면 다시 나온다)
+  const targets=[...TARGETS.filter(t=>activeTargets.some(p=>p.empNo===t.empNo)),...activeTargets.filter(p=>!TARGETS.some(t=>t.empNo===p.empNo))];
   // 내가 KPI 컨펌 체인에 있는 모든 피평가자 (단계 무관)
   const myKpiTargets=targets.filter(t=>{
     const chain=kpiChain[t.empNo]||{};
@@ -5445,7 +5491,7 @@ function AchPeerEvalView({currentUser,activeTargets,kpiItems,kpiApproval,moveKpi
       if(r.id!==sel.id) return r;
       const cb=Array.from(new Set([...(r.completedBy||[]),currentUser.empNo]));
       const done=req.every(e=>cb.includes(e));
-      return {...r,status:done?"완료":"작성중",progress:done?100:Math.round(cb.length/req.length*100),completedBy:cb,comments:{...(r.comments||{}),[currentUser.empNo]:comment}};
+      return {...r,status:done?"완료":"작성중",progress:done?100:doneShare(cb,req),completedBy:cb,comments:{...(r.comments||{}),[currentUser.empNo]:comment}};
     }));
     showToast(`${target.name} 업적 ${sel.stage} 제출 완료!`);
   };
@@ -5929,13 +5975,19 @@ function App() {
   useEffect(()=>{ if(storageLoaded) window.FS.save("growth",{growthSelections,growthOptions}); },[growthSelections,growthOptions,storageLoaded]);
   useEffect(()=>{ if(storageLoaded) window.FS.save("contributions",{contributions}); },[contributions,storageLoaded]);
 
-  // 같은 진행 행을 여러 평가자가 동시에 제출해 병합될 때, 현재 평가자 배정 기준으로 상태·진행률 재계산
+  // 퇴사자를 뺀 평가자 매칭·KPI 컨펌체인 — 화면·계산·병합에 쓴다. 저장·매칭 수정 화면·시즌 보관에는 원래 값(assignments·achAssignments·kpiChain)을 쓴다
+  const gone = useMemo(()=>goneOf(allPeople),[allPeople]);
+  const assignmentsEff = useMemo(()=>assignmentsWithoutGone(assignments,gone),[assignments,gone]);
+  const achAssignmentsEff = useMemo(()=>assignmentsWithoutGone(achAssignments,gone),[achAssignments,gone]);
+  const kpiChainEff = useMemo(()=>chainWithoutGone(kpiChain,gone),[kpiChain,gone]);
+
+  // 같은 진행 행을 여러 평가자가 동시에 제출해 병합될 때, 현재 평가자 배정(퇴사자 제외) 기준으로 상태·진행률 재계산
   useEffect(()=>{
     window.FS.resolvers = {
-      "progress:data": row=>fixMergedProgressRow(row,getEvaluators(assignments,row.targetEmpNo,row.stage),"본인진단"),
-      "kpi:achProgress": row=>fixMergedProgressRow(row,getEvaluators(achAssignments,row.targetEmpNo,row.stage),"자기진단"),
+      "progress:data": row=>fixMergedProgressRow(row,getEvaluators(assignmentsEff,row.targetEmpNo,row.stage),"본인진단"),
+      "kpi:achProgress": row=>fixMergedProgressRow(row,getEvaluators(achAssignmentsEff,row.targetEmpNo,row.stage),"자기진단"),
     };
-  },[assignments,achAssignments]);
+  },[assignmentsEff,achAssignmentsEff]);
 
   // 직원이 입력한 평가 내용은 저장하기 직전에 서버의 시즌 상태를 확인한다. 화면을 열어 둔 사이 시즌이 마감되거나 바뀌었으면 저장하지 않는다.
   // 관리자는 확인하지 않는다 (시즌 마감·시작·해제가 평가 내용을 직접 바꾼다)
@@ -5978,9 +6030,10 @@ function App() {
   const activeTargets = activePeople.filter(p=>p.empNo.startsWith("a"));
 
   // 화면에는 나중에 추가한 직원의 빠진 행·기록까지 채운 값을 넘긴다. 자동저장은 채우지 않은 원래 값(progressRows·achProgress·kpiApproval)으로 한다.
-  const progressFull = useMemo(()=>withMissingRows(progressRows,activeTargets,compRowsOf),[progressRows,allPeople]);
-  const achProgressFull = useMemo(()=>withMissingRows(achProgress,activeTargets,achRowsOf),[achProgress,allPeople]);
-  const kpiApprovalView = useMemo(()=>viewKpiApproval(kpiApproval,kpiChain,activeTargets),[kpiApproval,kpiChain,allPeople]);
+  // 퇴사자가 빠져서 남은 평가자가 모두 낸 차수는 화면에서 '완료'로 보고(settleRows), KPI 컨펌은 퇴사자 단계를 건너뛴다
+  const progressFull = useMemo(()=>settleRows(withMissingRows(progressRows,activeTargets,compRowsOf),assignmentsEff,"본인진단"),[progressRows,allPeople,assignmentsEff]);
+  const achProgressFull = useMemo(()=>settleRows(withMissingRows(achProgress,activeTargets,achRowsOf),achAssignmentsEff,"자기진단"),[achProgress,allPeople,achAssignmentsEff]);
+  const kpiApprovalView = useMemo(()=>viewKpiApproval(kpiApproval,kpiChainEff,activeTargets),[kpiApproval,kpiChainEff,allPeople]);
   const editProgress = fn=>setProgressRows(prev=>editWithMissingRows(prev,activeTargets,compRowsOf,fn));
   const editAchProgress = fn=>setAchProgress(prev=>editWithMissingRows(prev,activeTargets,achRowsOf,fn));
 
@@ -6371,6 +6424,7 @@ function App() {
             kpiApproval={kpiApprovalView} kpiItems={kpiItems} achProgress={achProgressFull} setAchProgress={editAchProgress}
             achScores={achScores} achWeights={achWeights} setAchWeights={setAchWeights}
             achAssignments={achAssignments} setAchAssignments={setAchAssignments}
+            gone={gone} assignmentsEff={assignmentsEff} achAssignmentsEff={achAssignmentsEff} kpiChainEff={kpiChainEff}
             finalWeights={finalWeights} setFinalWeights={setFinalWeights}
             essayAnswers={essayAnswers}
             growthOptions={growthOptions} setGrowthOptions={setGrowthOptions}
@@ -6387,7 +6441,7 @@ function App() {
                 if(!kpiConfirmed){
                   // 제출·회수·반려로 이력이 늘어날 때마다 화면을 저장된 내용으로 새로 만든다 (key)
                   return <fieldset disabled={viewOnly||kpiBusy} className="contents"><KpiSetupView key={(kpiApproval[currentUser.empNo]?.history||[]).length} currentUser={currentUser} kpiItems={kpiItems} setKpiItems={setKpiItems}
-                    kpiApproval={kpiApprovalView} moveKpi={moveKpi} kpiChain={kpiChain} showToast={showToast}
+                    kpiApproval={kpiApprovalView} moveKpi={moveKpi} kpiChain={kpiChainEff} showToast={showToast}
                     growthOptions={growthOptions} growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
                     kpiStructure={kpiStructure}/></fieldset>;
                 }
@@ -6399,9 +6453,9 @@ function App() {
               }
               // 타인평가 탭
               return <AchPeerEvalView currentUser={currentUser} activeTargets={activeTargets} kpiItems={kpiItems}
-                kpiApproval={kpiApprovalView} moveKpi={moveKpi} kpiChain={kpiChain}
+                kpiApproval={kpiApprovalView} moveKpi={moveKpi} kpiChain={kpiChainEff}
                 achScores={achScores} setAchScores={setAchScores} achProgress={achProgressFull} setAchProgress={editAchProgress}
-                achAssignments={achAssignments} showToast={showToast} kpiSelfText={kpiSelfText}
+                achAssignments={achAssignmentsEff} showToast={showToast} kpiSelfText={kpiSelfText}
                 growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
                 kpiStructure={kpiStructure} viewOnly={viewOnly||kpiBusy}/>;
             })()
@@ -6409,7 +6463,7 @@ function App() {
           ? <fieldset disabled={viewOnly} className="contents"><SelfDiagView currentUser={currentUser} progressRows={progressFull} setProgressRows={editProgress}
               leaderCompetencies={leaderCompetencies} memberCompetencies={memberCompetencies}
               scores={scores} setScores={setScores} essayAnswers={essayAnswers} setEssayAnswers={setEssayAnswers} showToast={showToast}/></fieldset>
-          : <PeerEvalView currentUser={currentUser} assignments={assignments} progressRows={progressFull} setProgressRows={editProgress}
+          : <PeerEvalView currentUser={currentUser} activeTargets={activeTargets} assignments={assignmentsEff} progressRows={progressFull} setProgressRows={editProgress}
               leaderCompetencies={leaderCompetencies} memberCompetencies={memberCompetencies}
               scores={scores} setScores={setScores} essayAnswers={essayAnswers} setEssayAnswers={setEssayAnswers} showToast={showToast} viewOnly={viewOnly}/>
       }
