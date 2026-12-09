@@ -941,7 +941,7 @@ const OLD_COMP_WEIGHTS = {"본인진단":20,"동료평가":20,"1차평가":30,"2
 function pastCompData(a,now) {
   const leaderCompetencies = a.leaderCompetencies||now.leaderCompetencies, memberCompetencies = a.memberCompetencies||now.memberCompetencies;
   const scores = a.scores||{};
-  let activeTargets = (a.people||[]).filter(p=>p.empStatus==="재직"&&p.empNo.startsWith("a"));
+  let activeTargets = targetsIn(a.people);
   if (!a.people) {
     const onlyIn = (x,y) => x.map(c=>c.title).filter(n=>!y.some(c=>c.title===n));   // 한쪽 문항에만 있는 역량 이름
     const sets = [[leaderCompetencies,onlyIn(leaderCompetencies,memberCompetencies)],[memberCompetencies,onlyIn(memberCompetencies,leaderCompetencies)]];
@@ -953,6 +953,13 @@ function pastCompData(a,now) {
   }
   const used = t => a.usedWeights ? (a.usedWeights[t.empNo]||{}).comp : (a.weights||now.weights||{})[t.empNo]||OLD_COMP_WEIGHTS;
   return {people:a.people,activeTargets:activeTargets.map(t=>({...t,compWeights:used(t)})),progressRows:a.progressRows||[],assignments:a.assignments||[],scores,leaderCompetencies,memberCompetencies,weights:a.weights};
+}
+const targetsIn = people => (people||[]).filter(p=>p.empStatus==="재직"&&p.empNo.startsWith("a"));
+// 보관 자료에 사람마다 실제로 쓴 가중치(usedWeights)를 더한다 (나중에 직위별 기본 비율이 바뀌어도 지난 점수가 그대로이게)
+// 지금 설정이 아니라 보관 자료 안의 설정으로 구하므로, 마감한 뒤에 바꾼 가중치는 들어가지 않는다
+function keepUsedWeights(a) {
+  if (a.usedWeights) return a;
+  return {...a,usedWeights:Object.fromEntries(targetsIn(a.people).map(t=>[t.empNo,{ach:stageWeightsOf("ach",a.achWeights,t),comp:stageWeightsOf("comp",a.weights,t),final:finalWeightOf(a.finalWeights,t)}]))};
 }
 
 // 최종: 업적·역량 환산점수 × 반영비율 + 성장 + 공헌.  d 에 finalWeights·growthSelections·contributions 추가
@@ -6064,9 +6071,7 @@ function App() {
     ["finalWeights","hr_final_weights",finalWeights,setFinalWeights],
   ];
   // 결과를 나중에 똑같이 다시 계산하는 데 필요한 값. 평가 내용과 함께 보관한다 (새 시즌에서 바꾸거나 초기화해도 지난 점수가 변하지 않게)
-  // usedWeights: 사람마다 실제로 쓴 가중치 (나중에 직위별 기본 비율이 바뀌어도 지난 점수가 그대로이게)
-  const settingsToKeep = () => ({people:allPeople,...Object.fromEntries(seasonSettings.map(([name,,now])=>[name,now])),
-    usedWeights:Object.fromEntries(activeTargets.map(t=>[t.empNo,{ach:stageWeightsOf("ach",achWeights,t),comp:stageWeightsOf("comp",weights,t),final:finalWeightOf(finalWeights,t)}]))});
+  const settingsToKeep = () => ({people:allPeople,...Object.fromEntries(seasonSettings.map(([name,,now])=>[name,now]))});
   const restoreSettings = a => seasonSettings.forEach(([name,key,now,set])=>{
     const v = a[name];
     if (v===undefined||JSON.stringify(v)===JSON.stringify(now)) return;
@@ -6084,7 +6089,7 @@ function App() {
   // 지금 평가 내용이 비어 있으면 보관 자료를 그대로 두고 공헌도만 합친다
   const archiveOnLeave = () => {
     const cur = seasonArchive[currentSeasonId]||{};
-    const next = nowHasAll(cur) ? {assignments,...settingsToKeep(),...cur,...evalData} : {...cur,contributions:{...cur.contributions,...contributions}};
+    const next = nowHasAll(cur) ? keepUsedWeights({assignments,...settingsToKeep(),...cur,...evalData}) : {...cur,contributions:{...cur.contributions,...contributions}};
     return window.FS._eq(cur,next) ? seasonArchive : {...seasonArchive,[currentSeasonId]:next};
   };
   // 시즌 목록·현재 시즌·보관 자료를 한 번에 저장한다. 저장하지 못하면 화면도 바꾸지 않는다 (보관되지 않았는데 평가 내용이 비워지는 일이 없게)
@@ -6140,7 +6145,7 @@ function App() {
   };
   const closeSeason = async (seasonId) => {
     if (!(await ensureFreshForSeasonOp())) return;
-    const archived = {assignments,...evalData,...settingsToKeep()};
+    const archived = keepUsedWeights({assignments,...evalData,...settingsToKeep()});
     if (!(await saveSeasons(withStatus(seasonId,"마감"),currentSeasonId,{...seasonArchive,[seasonId]:archived}))) return;
     showToast("시즌이 마감되었습니다.");
   };
