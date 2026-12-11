@@ -498,6 +498,19 @@ const SCORE_LABELS = {4:"매우 우수",3:"우수",2:"보통",1:"미흡",0:"매�
 function makeSeason(year,period){
   return {id:`${year}-${period}`,year,period,name:`${year}년 메가라인 ${period} 인사평가`,status:"진행중"};
 }
+// ── 평가 시작일 ── 이 날 전에는 KPI와 성장평가만 작성하고, 자기평가(업적 자기진단·역량 본인진단)는 잠가 둔다.
+// 관리자가 '시즌 관리'에서 시즌마다 정한다 (settings.hr_eval_start = {시즌 id: "2027-06-01"}, 저장 버튼을 눌러야 반영).
+// 정하지 않은 시즌은 인사평가 추진 일정에 맞춰 중간평가는 6월 1일, 최종평가는 11월 1일로 본다.
+function evalStartOf(season,saved){
+  const d=(saved||{})[season?.id]||`${season?.year}-${season?.period==="최종"?"11":"06"}-01`;
+  return /^\d{4}-\d{2}-\d{2}$/.test(d)?d:"";
+}
+// 아직 시작일 전이면 그 날짜, 시작했거나 날짜를 알 수 없으면 "" (잠그지 않음)
+function evalLockedUntil(season,saved,now=new Date()){
+  const d=evalStartOf(season,saved), p=n=>String(n).padStart(2,"0");
+  return d&&`${now.getFullYear()}-${p(now.getMonth()+1)}-${p(now.getDate())}`<d?d:"";
+}
+const dateLabel = d => {const [y,m,day]=d.split("-").map(Number);return `${y}년 ${m}월 ${day}일`;};
 // 점수 키: "타겟사번|단계|평가자사번|역량명|문항번호"
 const SK = (t,st,ev,comp,qi) => `${t}|${st}|${ev}|${comp}|${qi}`;
 
@@ -2205,6 +2218,19 @@ function SelfDiagView({currentUser,progressRows,setProgressRows,leaderCompetenci
   );
 }
 
+// 평가 시작일 전에 역량 본인진단을 열었을 때
+function EvalNotOpen({date}) {
+  return (
+    <div className="flex flex-1 items-center justify-center p-12">
+      <div className="text-center max-w-md">
+        <div className="text-5xl mb-4">🔒</div>
+        <h2 className="text-xl font-bold">아직 평가 기간이 아닙니다</h2>
+        <p className="mt-2 text-sm text-slate-400 leading-relaxed">역량평가 본인진단은 {dateLabel(date)}부터 할 수 있습니다.<br/>지금은 '업적평가'에서 KPI와 성장평가만 작성합니다.</p>
+      </div>
+    </div>
+  );
+}
+
 // ── 타인평가 뷰 (req 5 포함) ──────────────────────────────────────────────────
 function PeerEvalView({currentUser,activeTargets,assignments,progressRows,setProgressRows,leaderCompetencies,memberCompetencies,scores,setScores,essayAnswers,setEssayAnswers,showToast,viewOnly}) {
   const [selectedId,setSelectedId] = useState("");
@@ -3036,6 +3062,55 @@ function UnsavedModal({tabLabel, onStay, onLeave}) {
   );
 }
 
+// 관리자가 KPI를 본인에게 되돌릴 때 의견을 적는 창. 저장하지 못하면(onSend 가 false) 적은 글을 지우지 않고 그대로 둔다
+function KpiRewriteModal({name,text0,onSend,onClose}) {
+  const [text,setText] = useState(text0);
+  const [busy,setBusy] = useState(false);
+  const send = async () => {
+    if (busy||!text.trim()) return;
+    setBusy(true);
+    if (await onSend(text.trim())) onClose(); else setBusy(false);
+  };
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
+      <div className="w-full max-w-lg rounded-3xl bg-slate-800 p-6 shadow-2xl">
+        <h3 className="text-base font-bold text-slate-100">{name}님에게 KPI 재작성 요청</h3>
+        <ul className="mt-2 list-disc pl-5 space-y-1 text-xs text-slate-400 leading-relaxed">
+          <li>KPI가 '반려'로 바뀌어 본인이 고칠 수 있습니다. 작성한 내용은 지워지지 않습니다.</li>
+          <li>본인이 다시 제출하면 컨펌을 처음부터 다시 받습니다.</li>
+        </ul>
+        <label className="mt-4 mb-1 block text-xs font-semibold text-slate-300">의견 (필수) · 본인과 컨펌권자에게 보입니다</label>
+        <textarea value={text} onChange={e=>setText(e.target.value)} rows={5} autoFocus placeholder="무엇을 어떻게 고치면 되는지 적어 주세요."
+          className="w-full rounded-xl border border-slate-600 bg-white px-3 py-2.5 text-sm text-slate-900 resize-y focus:outline-none focus:border-indigo-500"/>
+        <div className="mt-4 flex gap-2 justify-end">
+          <Btn onClick={onClose}>취소</Btn>
+          <Btn primary onClick={send} className={busy||!text.trim()?"opacity-40":""}>재작성 요청</Btn>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// 시즌 관리: 이 시즌의 평가 시작일을 정한다
+function EvalStartSetting({season,saved,onSave}) {
+  const now=evalStartOf(season,saved), lock=evalLockedUntil(season,saved);
+  const [d,setD] = useState(now);
+  useEffect(()=>setD(now),[now]);
+  return (
+    <div className="mt-4 rounded-xl border border-slate-700/50 bg-slate-900/40 px-4 py-3">
+      <div className="flex items-center gap-2 flex-wrap">
+        <span className="text-sm font-semibold text-slate-200">평가 시작일</span>
+        <span className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${lock?"bg-amber-900/40 text-amber-400":"bg-green-900/40 text-green-400"}`}>{lock?`🔒 자기평가 잠김 (${dateLabel(lock)}에 열림)`:"자기평가 열림"}</span>
+      </div>
+      <p className="mt-1 text-xs text-slate-400 leading-relaxed">이 날 전에는 직원이 KPI와 성장평가만 작성할 수 있습니다. 업적 자기진단과 역량 본인진단은 이 날부터 열립니다.</p>
+      <div className="mt-2 flex items-center gap-2 flex-wrap">
+        <input type="date" value={d} onChange={e=>setD(e.target.value)} className="h-9 rounded-xl border border-slate-600 bg-white px-3 text-sm text-slate-900 focus:outline-none focus:border-indigo-500"/>
+        <Btn onClick={()=>onSave(d)} primary={!!d&&d!==now}>시작일 저장</Btn>
+      </div>
+    </div>
+  );
+}
+
 // ── 관리자 뷰 ──────────────────────────────────────────────────────────────────
 // ── 성장평가 관리 패널 (별도 컴포넌트) ──────────────────────────────────────
 function GrowthAdminPanel({growthOptions,setGrowthOptions,growthSelections,setGrowthSelections,activeTargets,showToast,stopIfClosed,kpiApproval}) {
@@ -3131,7 +3206,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
   achAssignments,setAchAssignments,finalWeights,setFinalWeights,essayAnswers,
   gone,assignmentsEff,achAssignmentsEff,kpiChainEff,   // 퇴사자를 뺀 매칭 (진행현황·결과용). 매칭을 고치는 칸과 저장에는 위의 원래 값을 쓴다
   growthOptions,setGrowthOptions,growthSelections,setGrowthSelections,
-  kpiStructure,setKpiStructure,moveKpi,contributions,setContributions}) {
+  kpiStructure,setKpiStructure,evalStart,setEvalStart,moveKpi,contributions,setContributions}) {
 
   // '공통'과 '역량평가'가 보던 탭을 따로 기억한다 (하나로 같이 쓰면 다른 쪽에 없는 탭이 골라져 빈 화면이 나온다)
   const [tabs,setTabs] = useState({"공통":"employees","역량":"dashboard"});
@@ -3198,17 +3273,34 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
     if (closed) showToast("⚠ 마감된 시즌입니다. 시즌 관리에서 마감을 '해제'한 뒤에 할 수 있습니다.");
     return closed;
   };
-  // 기준과 다르거나 성장평가가 빠진 채 제출된 KPI를 '반려(재작성 요청)'로 되돌린다. 작성 내용은 그대로 두고 상태만 바꾼다.
-  const requestKpiRewrite=(t,offForm)=>{
-    if (stopIfClosed()) return;
-    const basis=kpiGroupsNow.filter(g=>g.count>0).map(g=>`${g.name} ${g.points}점(${g.count}개)`).join(" + ");
-    setConfirmModal({
-      message:`${t.name}의 KPI를 '반려(재작성 요청)' 상태로 되돌리시겠습니까?\n\n· 작성한 KPI와 성장평가 내용은 지워지지 않습니다.\n· 본인이 ${offForm?"새 KPI 구성에 맞게 고쳐서":"성장평가까지 모두 작성해서"} 다시 제출해야 하고, 컨펌도 처음부터 다시 진행됩니다.`,
-      onConfirm:async()=>{
-        const comment=offForm?`KPI 구성 기준 변경에 따른 재작성 요청 — ${basis}에 맞게 다시 작성해 주세요.`:"성장평가가 빠져 있어 재작성을 요청합니다 — 성장평가까지 모두 작성해서 다시 제출해 주세요.";
-        if (await moveKpi(t.empNo,{status:"반려",currentStageIdx:0},{stageIdx:-1,action:"반려",comment})) showToast(`${t.name}에게 KPI 재작성을 요청했습니다.`);
-      }
-    });
+  // 제출·확정된 KPI를 본인에게 되돌린다 (재작성 요청). 상태만 '반려'로 바꾸고 작성 내용은 그대로 둔다.
+  // 본인이 관리자의 의견을 보고 고쳐서 다시 제출하면 컨펌을 처음부터 다시 받는다. 업적 자기진단·평가가 시작된 뒤에는 되돌리지 않는다.
+  const [rewriteOf,setRewriteOf] = useState(null);   // 재작성 요청 창을 연 사람
+  const isKpiSent = t => ["제출됨","컨펌중","확정"].includes(kpiApproval[t.empNo]?.status);
+  const rewriteText = t => {   // 의견 칸에 미리 넣어 둘 글 (KPI 구성 기준과 다르거나 성장평가가 빠졌을 때)
+    const form=getKpiFormState(kpiItems[t.empNo]||[],kpiGroupsNow);
+    if (form==="legacy"||form==="mismatch") return `KPI 구성 기준 변경에 따른 재작성 요청 — ${kpiGroupsNow.filter(g=>g.count>0).map(g=>`${g.name} ${g.points}점(${g.count}개)`).join(" + ")}에 맞게 다시 작성해 주세요.`;
+    return checkGrowth(growthSelections[t.empNo]).length?"성장평가가 빠져 있어 재작성을 요청합니다 — 성장평가까지 모두 작성해서 다시 제출해 주세요.":"";
+  };
+  const sendRewrite = async comment => {
+    if (!isKpiSent(rewriteOf)) { showToast(`${rewriteOf.name}님이 이미 KPI를 고치고 있습니다.`); return true; }   // 창을 열어 둔 사이에 본인이 회수했거나 컨펌권자가 반려함
+    const done = await moveKpi(rewriteOf.empNo,{status:"반려",currentStageIdx:0},{stageIdx:-1,action:"반려",comment});
+    if (done) showToast(`${rewriteOf.name}님에게 KPI 재작성을 요청했습니다.`);
+    return done;
+  };
+  const rewriteBtn = (t,warn) => {
+    if (!isKpiSent(t)) return null;
+    if (isAchSelfDiagDone(achProgress,t.empNo)||ACH_EVAL_STAGES.some(s=>(getAchRow(achProgress,t.empNo,s)?.completedBy||[]).length>0))
+      return <span className="text-[11px] text-slate-500" title="업적 자기진단이나 평가가 이미 제출되어 되돌릴 수 없습니다. 되돌리려면 '진행현황'에서 먼저 평가를 해제하세요.">평가 진행 중</span>;
+    return <button onClick={()=>{if(!stopIfClosed()) setRewriteOf(t);}} className={`rounded-lg px-2.5 py-1 text-xs font-semibold transition ${warn?"bg-amber-900/30 text-amber-400 hover:bg-amber-900/60 hover:text-amber-300":"bg-slate-700 text-slate-300 hover:bg-slate-600"}`}>재작성 요청</button>;
+  };
+  const kpiStatusChip = status => <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${status==="확정"?"bg-green-900/40 text-green-400":status==="반려"?"bg-red-900/40 text-red-400":status==="대기중"?"bg-slate-700/50 text-slate-400":"bg-blue-900/40 text-blue-400"}`}>{status}</span>;
+  const saveEvalStart = (seasonId,d) => {
+    if (!d) { showToast("평가 시작일을 선택해 주세요."); return; }
+    const v={...evalStart,[seasonId]:d};
+    setEvalStart(v);
+    try{localStorage.setItem("hr_eval_start",JSON.stringify(v));}catch(e){}
+    showToast(`평가 시작일을 ${dateLabel(d)}로 저장했습니다.`);
   };
   const getDAW=t=>stageWeightsOf("ach",draftAchWeights,t);
   const updateDAW=(t,stage,val)=>{setDraftAchWeights(p=>({...p,[t.empNo]:{...stageWeightsOf("ach",p,t),[stage]:Number(val)}}));setAchWDirty(true);};
@@ -3442,6 +3534,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
       {warnModal&&<UnsavedModal tabLabel={TAB_LABEL[warnModal.from]} onStay={()=>setWarnModal(null)} onLeave={handleLeave}/>}
+      {rewriteOf&&<KpiRewriteModal name={rewriteOf.name} text0={rewriteText(rewriteOf)} onSend={sendRewrite} onClose={()=>setRewriteOf(null)}/>}
       {confirmModal&&(
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4">
           <div className="w-full max-w-sm rounded-3xl bg-slate-800 p-6 shadow-2xl">
@@ -3534,7 +3627,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                     <div className="rounded-2xl border border-slate-700/50 bg-slate-800 overflow-hidden shadow-xl">
                       <div className="px-5 py-3 border-b border-slate-700/50">
                         <div className="font-bold text-sm">KPI 설정 현황</div>
-                        <p className="text-[11px] text-slate-400 mt-1">현재 KPI 구성 기준: {kpiGroupsNow.filter(g=>g.count>0).map(g=>`${g.no} ${g.name} ${g.points}점(${g.count}개)`).join(" + ")}. 기준과 다르거나 성장평가가 빠진 채 제출·확정된 KPI는 [재작성 요청]으로 본인에게 되돌릴 수 있습니다(작성 내용은 그대로 유지).</p>
+                        <p className="text-[11px] text-slate-400 mt-1">현재 KPI 구성 기준: {kpiGroupsNow.filter(g=>g.count>0).map(g=>`${g.no} ${g.name} ${g.points}점(${g.count}개)`).join(" + ")}. 제출·확정된 KPI는 [재작성 요청]으로 의견을 적어 본인에게 되돌릴 수 있습니다(작성 내용은 그대로 유지). 기준과 다르거나 성장평가가 빠진 KPI는 버튼이 주황색입니다.</p>
                       </div>
                       <div className="overflow-x-auto">
                       <table className="w-full text-sm">
@@ -3552,12 +3645,11 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                             const sentIn=["제출됨","컨펌중","확정"].includes(appr.status);
                             const offForm=form==="legacy"||form==="mismatch";
                             const noGrowth=sentIn&&checkGrowth(growthSelections[t.empNo]).length>0;   // 예전 방식으로 성장평가 없이 제출된 KPI
-                            const achStarted=isAchSelfDiagDone(achProgress,t.empNo)||ACH_EVAL_STAGES.some(s=>(getAchRow(achProgress,t.empNo,s)?.completedBy||[]).length>0);
                             return (
                               <tr key={t.empNo} className="hover:bg-slate-700">
                                 <td className="px-4 py-3 font-medium">{t.name}</td>
                                 <td className="px-4 py-3 text-xs text-slate-500">{t.dept}·{t.title}</td>
-                                <td className="px-4 py-3"><span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${appr.status==="확정"?"bg-green-900/40 text-green-400":appr.status==="반려"?"bg-red-900/40 text-red-400":appr.status==="대기중"?"bg-slate-700/50 text-slate-400":"bg-blue-900/40 text-blue-400"}`}>{appr.status}</span></td>
+                                <td className="px-4 py-3">{kpiStatusChip(appr.status)}</td>
                                 <td className="px-4 py-3 text-xs text-slate-500">{appr.status==="확정"?"완료":KPI_CONFIRM_STAGES[getNextValidIdx(kpiChainEff,t.empNo,appr.currentStageIdx-1)]
                                   ||<span className="rounded-full bg-amber-900/40 px-2 py-0.5 text-[11px] font-semibold text-amber-400 whitespace-nowrap" title="'KPI 컨펌체인' 탭에서 컨펌자를 지정하고 저장해야 컨펌을 진행할 수 있습니다.">컨펌자 없음</span>}</td>
                                 <td className="px-4 py-3 text-xs">{items2.length}개</td>
@@ -3570,12 +3662,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                                     :<span className="rounded-full bg-red-900/40 px-2 py-0.5 text-[11px] font-semibold text-red-400" title={formErrs.join("\n")}>기준 불일치</span>}
                                 </td>
                                 <td className="px-4 py-3 text-xs text-slate-500">{achStatus}</td>
-                                <td className="px-4 py-3 text-xs whitespace-nowrap">
-                                  {sentIn&&(offForm||noGrowth)&&!achStarted?(
-                                    <button onClick={()=>requestKpiRewrite(t,offForm)} className="rounded-lg bg-amber-900/30 px-2.5 py-1 text-xs font-semibold text-amber-400 hover:bg-amber-900/60 hover:text-amber-300 transition">재작성 요청</button>
-                                  ):sentIn&&(offForm||noGrowth)?<span className="text-[11px] text-slate-500" title="업적 자기진단·평가가 이미 진행되어 되돌릴 수 없습니다.">평가 진행 중</span>
-                                  :<span className="text-slate-600">-</span>}
-                                </td>
+                                <td className="px-4 py-3 text-xs whitespace-nowrap">{rewriteBtn(t,offForm||noGrowth)||<span className="text-slate-600">-</span>}</td>
                               </tr>
                             );
                           })}
@@ -3753,7 +3840,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                         <div key={t.empNo} className="rounded-2xl border border-slate-700/50 bg-slate-800 overflow-hidden shadow-xl">
                           <div className="px-5 py-3 border-b border-slate-700/50 font-bold text-sm flex items-center justify-between">
                             <span>{t.name} <span className="text-xs text-slate-400 font-normal">{t.dept}·{t.title}</span></span>
-                            <span className="text-xs text-slate-400 flex items-center gap-2">{(()=>{const f=getKpiFormState(items2,kpiGroupsNow);return f==="legacy"?<span className="rounded-full bg-amber-900/40 px-2 py-0.5 text-[10px] font-semibold text-amber-400">이전 형식</span>:f==="mismatch"?<span className="rounded-full bg-red-900/40 px-2 py-0.5 text-[10px] font-semibold text-red-400">기준 불일치</span>:null;})()}{items2.length}개 / {items2.reduce((a,i)=>a+(Number(i.weight)||0),0)}점</span>
+                            <span className="text-xs text-slate-400 flex items-center gap-2">{(()=>{const f=getKpiFormState(items2,kpiGroupsNow);return f==="legacy"?<span className="rounded-full bg-amber-900/40 px-2 py-0.5 text-[10px] font-semibold text-amber-400">이전 형식</span>:f==="mismatch"?<span className="rounded-full bg-red-900/40 px-2 py-0.5 text-[10px] font-semibold text-red-400">기준 불일치</span>:null;})()}{items2.length}개 / {items2.reduce((a,i)=>a+(Number(i.weight)||0),0)}점{kpiStatusChip(kpiApproval[t.empNo]?.status||"대기중")}{rewriteBtn(t)}</span>
                           </div>
                           {items2.length===0?(
                             <div className="px-5 py-4 text-sm text-slate-500">설정된 KPI가 없습니다.</div>
@@ -4435,6 +4522,7 @@ function AdminView({assignments,setAssignments,progressRows,setProgressRows,
                     <span className="rounded-full bg-green-900/40 text-green-400 px-3 py-1 text-sm font-semibold">{cs.status}</span>
                     <span className="text-base font-bold">{cs.name}</span>
                   </div>
+                  {cs.status==="진행중"&&<EvalStartSetting season={cs} saved={evalStart} onSave={d=>saveEvalStart(cs.id,d)}/>}
                   {cs.status==="진행중"&&(
                     <div className="mt-4">
                       <Btn onClick={()=>{
@@ -4904,7 +4992,7 @@ function FinalResultsDashboard(props) {
   );
 }
 
-function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,moveKpi,kpiChain,showToast,growthOptions,growthSelections,setGrowthSelections,kpiStructure}) {
+function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,moveKpi,kpiChain,showToast,growthOptions,growthSelections,setGrowthSelections,kpiStructure,evalLock}) {
   const empNo=currentUser.empNo;
   const approval=kpiApproval[empNo]||{status:"대기중",currentStageIdx:0,history:[]};
   const groups=getKpiGroups(kpiStructure);
@@ -5034,7 +5122,7 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,moveKpi,kpiC
               <div className="text-2xl leading-7">⏳</div>
               <div>
                 <h3 className="text-lg font-bold text-slate-100">KPI 컨펌 진행 중입니다</h3>
-                {nowAt>=0&&<p className="mt-1 text-xs text-slate-300 leading-relaxed">제출한 KPI와 성장평가를 아래 컨펌권자가 확인합니다. 컨펌이 끝나면 확정되고, 업적 자기진단을 할 수 있습니다.</p>}
+                {nowAt>=0&&<p className="mt-1 text-xs text-slate-300 leading-relaxed">제출한 KPI와 성장평가를 아래 컨펌권자가 확인합니다. 컨펌이 끝나면 확정{evalLock?`됩니다. 업적 자기진단은 ${dateLabel(evalLock)}부터 할 수 있습니다.`:"되고, 업적 자기진단을 할 수 있습니다."}</p>}
               </div>
             </div>
             <div className="px-5 py-4">
@@ -5092,7 +5180,7 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,moveKpi,kpiC
             <div className="text-red-500 text-xl shrink-0">⚠</div>
             <div className="flex-1">
               <div className="flex items-center gap-2 mb-1"><span className="text-sm font-bold text-red-700">KPI 반려됨</span><span className="text-xs text-red-400">{lastRejection.ts} · {getPerson(lastRejection.actor).name}</span></div>
-              <p className="text-sm text-red-700 leading-relaxed">{lastRejection.comment||"(반려 의견 없음)"}</p>
+              <p className="text-sm text-red-700 leading-relaxed whitespace-pre-wrap break-words">{lastRejection.comment||"(반려 의견 없음)"}</p>
               <p className="mt-2 text-xs text-red-500">KPI와 성장평가를 고친 뒤 맨 아래 '제출하기'를 눌러 다시 제출하세요.</p>
             </div>
           </div>
@@ -5100,7 +5188,7 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,moveKpi,kpiC
         {isConfirmed&&(
           <div className="rounded-2xl border border-green-700/50 bg-green-50 p-4 flex items-center gap-3">
             <div className="text-2xl">✅</div>
-            <div><p className="text-sm font-semibold text-green-800">KPI 확정 완료</p><p className="text-xs text-green-600 mt-0.5">업적평가 탭 자기진단에서 업적 자기진단을 진행하세요.</p></div>
+            <div><p className="text-sm font-semibold text-green-800">KPI 확정 완료</p><p className="text-xs text-green-600 mt-0.5 leading-relaxed">{evalLock?`업적 자기진단은 ${dateLabel(evalLock)}부터 할 수 있습니다. KPI를 고쳐야 하면 인사 담당자에게 알려 주세요.`:"업적평가 탭 자기진단에서 업적 자기진단을 진행하세요."}</p></div>
           </div>
         )}
         {/* KPI 항목 — 구분(① 사업계획 연계 과제 / ② 핵심 추진과제)별 칸 */}
@@ -5215,7 +5303,7 @@ function KpiSetupView({currentUser,kpiItems,setKpiItems,kpiApproval,moveKpi,kpiC
           <div className="px-5 py-4 space-y-3">
             {!canEdit?(<>
               {gs.optionId&&<GrowthPlan gs={gs}/>}
-              {growthErrs.length>0&&<p className="rounded-xl border border-amber-700/50 bg-amber-900/20 px-4 py-3 text-xs text-amber-300 leading-relaxed">성장평가를 다 쓰지 않고 제출한 KPI입니다. {canWithdraw?"위의 '회수하기'를 누른 뒤 작성해서 다시 제출해 주세요.":"컨펌권자에게 반려를 요청한 뒤 작성해서 다시 제출해 주세요."}</p>}
+              {growthErrs.length>0&&<p className="rounded-xl border border-amber-700/50 bg-amber-900/20 px-4 py-3 text-xs text-amber-300 leading-relaxed">성장평가를 다 쓰지 않고 제출한 KPI입니다. {canWithdraw?"위의 '회수하기'를 누른 뒤 작성해서 다시 제출해 주세요.":isConfirmed?"인사 담당자에게 재작성 요청을 부탁해 주세요.":"컨펌권자에게 반려를 요청한 뒤 작성해서 다시 제출해 주세요."}</p>}
             </>):growthOptions.length===0?(
               <p className="rounded-xl border border-amber-700/50 bg-amber-900/20 px-4 py-3 text-xs text-amber-300 leading-relaxed">관리자가 성장평가 항목을 아직 등록하지 않아 제출할 수 없습니다. 작성한 KPI는 임시저장해 두고, 항목이 등록된 뒤 새로고침(F5)해서 제출해 주세요.</p>
             ):(<>
@@ -5613,6 +5701,7 @@ function AchPeerEvalView({currentUser,activeTargets,kpiItems,kpiApproval,moveKpi
                 const cs2=["피평가자 제출",...vs2,"확정"];
                 const vc=vs2.indexOf(KPI_CONFIRM_STAGES[ki.currentStageIdx]);
                 const ci=ki.status==="확정"?cs2.length-1:["대기중","작성중","반려"].includes(ki.status)?0:vc>=0?vc+1:1;
+                const rejAt=(ki.history||[]).filter(h=>h.action==="반려").slice(-1)[0]?.stageIdx;   // 마지막으로 반려한 단계 (관리자의 재작성 요청은 -1)
                 return (<>
                   <div className="rounded-2xl border border-slate-600/70 bg-slate-800 overflow-hidden shadow-lg">
                     <div className="px-5 py-3 bg-slate-700/60 border-b border-slate-600/70 flex items-center justify-between">
@@ -5624,7 +5713,7 @@ function AchPeerEvalView({currentUser,activeTargets,kpiItems,kpiApproval,moveKpi
                         {cs2.map((stage,idx)=>{
                           const isDone=idx<ci||(ki.status==="확정"&&idx<cs2.length-1);
                           const isCur=idx===ci&&ki.status!=="확정";
-                          const isRej=ki.status==="반려"&&idx===1;
+                          const isRej=ki.status==="반려"&&rejAt>=0&&vs2[idx-1]===KPI_CONFIRM_STAGES[rejAt];
                           const isMine=idx>0&&idx<cs2.length-1&&!!((kpiChain[sel.targetEmpNo]||{})[vs2[idx-1]]||[]).includes(currentUser.empNo);
                           return (
                             <React.Fragment key={stage}>
@@ -5655,7 +5744,7 @@ function AchPeerEvalView({currentUser,activeTargets,kpiItems,kpiApproval,moveKpi
                               <span className="text-xs text-slate-400">{getPerson(h.actor).title}</span>
                               <span className="ml-auto text-xs text-slate-300">{h.ts}</span>
                             </div>
-                            {h.comment&&<div className="mt-1.5 rounded-xl bg-red-50 border border-red-100 px-3 py-2 text-xs text-red-700">{h.comment}</div>}
+                            {h.comment&&<div className="mt-1.5 rounded-xl bg-red-50 border border-red-100 px-3 py-2 text-xs text-red-700 whitespace-pre-wrap break-words">{h.comment}</div>}
                           </div>
                         ))}
                       </div>
@@ -5859,6 +5948,7 @@ function App() {
   const [achAssignments,setAchAssignments] = useState(()=>initAchAssignments());
   const [kpiItems,setKpiItems] = useState({});
   const [kpiStructure,setKpiStructure] = useState(null); // 관리자 'KPI 구성 설정' (settings.hr_kpi_structure). null = 기본값(연계 70점·3개 + 핵심 30점·1개)
+  const [evalStart,setEvalStart] = useState({}); // 관리자 '평가 시작일' (settings.hr_eval_start = {시즌 id: 날짜}). 없는 시즌은 기본 날짜(evalStartOf)
   const [contributions,setContributions] = useState({});
   const [kpiApproval,setKpiApproval] = useState(()=>initKpiApproval());
   const [kpiBusy,setKpiBusy] = useState(false); // KPI 제출·회수·컨펌·반려를 서버에 저장하는 중
@@ -5893,8 +5983,8 @@ function App() {
           const raw=p("hr_ach_weights"), rs=p("hr_seasons"), rc=fsSettings["hr_current_season_id"];
           const rx=p("hr_season_archive");
           const rfw=p("hr_final_weights"), rgo=p("hr_growth_options");
-          const rks=p("hr_kpi_structure");
-          if(rks){setKpiStructure(rks);}
+          const rks=p("hr_kpi_structure"), res=p("hr_eval_start");
+          if(rks){setKpiStructure(rks);} if(res){setEvalStart(res);}
           if(ra){setAssignments(ra);} if(rl){setLeaderCompetencies(rl);} if(rm){setMemberCompetencies(rm);}
           if(rw){setWeights(rw);} if(rkc){setKpiChain(rkc);} if(raa){setAchAssignments(raa);}
           if(raw){setAchWeights(raw);} if(rs){setSeasons(rs);}
@@ -5912,6 +6002,8 @@ function App() {
           const rfw=localStorage.getItem("hr_final_weights"); const rgo=localStorage.getItem("hr_growth_options");
           const rks=localStorage.getItem("hr_kpi_structure");
           if(rks&&rks!=="null"){try{setKpiStructure(JSON.parse(rks));}catch(e){}}
+          const res=localStorage.getItem("hr_eval_start");
+          if(res&&res!=="null"){try{setEvalStart(JSON.parse(res));}catch(e){}}
           if(ra){setAssignments(JSON.parse(ra));} if(rl){setLeaderCompetencies(JSON.parse(rl));}
           if(rm){setMemberCompetencies(JSON.parse(rm));} if(rw){setWeights(JSON.parse(rw));}
           if(rkc){setKpiChain(JSON.parse(rkc));} if(raa){setAchAssignments(JSON.parse(raa));}
@@ -6105,6 +6197,7 @@ function App() {
       hr_ach_assignments: JSON.stringify(achAssignments),
       hr_ach_weights: JSON.stringify(achWeights),
       ...(kpiStructure?{hr_kpi_structure:JSON.stringify(kpiStructure)}:{}),
+      ...(Object.keys(evalStart).length?{hr_eval_start:JSON.stringify(evalStart)}:{}),
     };
     const blob = new Blob([JSON.stringify(data,null,2)],{type:"application/json"});
     const url = URL.createObjectURL(blob);
@@ -6129,6 +6222,7 @@ function App() {
         if(data.hr_ach_assignments){const v=JSON.parse(data.hr_ach_assignments);localStorage.setItem("hr_ach_assignments",data.hr_ach_assignments);setAchAssignments(v);}
         if(data.hr_ach_weights){const v=JSON.parse(data.hr_ach_weights);localStorage.setItem("hr_ach_weights",data.hr_ach_weights);setAchWeights(v);}
         if(data.hr_kpi_structure){const v=JSON.parse(data.hr_kpi_structure);if(v){localStorage.setItem("hr_kpi_structure",data.hr_kpi_structure);setKpiStructure(v);}}
+        if(data.hr_eval_start){const v=JSON.parse(data.hr_eval_start);if(v){localStorage.setItem("hr_eval_start",data.hr_eval_start);setEvalStart(v);}}
         showToast("설정을 성공적으로 가져왔습니다.");
       } catch(err) {
         showToast("파일 형식이 올바르지 않습니다.");
@@ -6343,6 +6437,8 @@ function App() {
 
   // 직원 화면을 보기만 되게 한다: 마감된 시즌이거나, 열어 둔 사이 시즌이 마감·변경된 화면
   const viewOnly = !!outdated||seasons.some(s=>s.id===currentSeasonId&&s.status==="마감");
+  // 평가 시작일 전이면 그 날짜. 그동안 직원은 KPI와 성장평가만 작성하고 자기평가는 할 수 없다 (이미 제출한 자기평가는 볼 수 있다)
+  const evalLock = evalLockedUntil(seasons.find(s=>s.id===currentSeasonId),evalStart);
   const showSelfDiagTab = currentUser&&currentUser.role==="evaluator"&&!NO_SELF_DIAG.has(currentUser.empNo)&&activeTargets.some(t=>t.empNo===currentUser.empNo);
 
   if (!currentUser) return <><Toast message={toast} onClose={()=>setToast("")}/><LoginScreen users={users} activePeople={activePeople} onEvaluatorLogin={onEvaluatorLogin} onAdminLogin={onAdminLogin} seasonName={seasons.find(s=>s.id===currentSeasonId)?.name}/></>;
@@ -6430,6 +6526,7 @@ function App() {
             growthOptions={growthOptions} setGrowthOptions={setGrowthOptions}
             growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
             kpiStructure={kpiStructure} setKpiStructure={setKpiStructure} moveKpi={moveKpi}
+            evalStart={evalStart} setEvalStart={setEvalStart}
             contributions={contributions} setContributions={setContributions}/>
         : evalType==="업적"
           ? (() => {
@@ -6438,12 +6535,12 @@ function App() {
               const isTarget = activeTargets.some(t=>t.empNo===currentUser.empNo);
               // 피평가자 탭 (본인이 피평가자인 경우)
               if(evalTab==="selfDiag"&&showSelfDiagTab){
-                if(!kpiConfirmed){
+                if(!kpiConfirmed||(evalLock&&!selfDone)){   // 확정된 뒤에도 평가 시작일 전에는 확정된 KPI를 보여 준다
                   // 제출·회수·반려로 이력이 늘어날 때마다 화면을 저장된 내용으로 새로 만든다 (key)
                   return <fieldset disabled={viewOnly||kpiBusy} className="contents"><KpiSetupView key={(kpiApproval[currentUser.empNo]?.history||[]).length} currentUser={currentUser} kpiItems={kpiItems} setKpiItems={setKpiItems}
                     kpiApproval={kpiApprovalView} moveKpi={moveKpi} kpiChain={kpiChainEff} showToast={showToast}
                     growthOptions={growthOptions} growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
-                    kpiStructure={kpiStructure}/></fieldset>;
+                    kpiStructure={kpiStructure} evalLock={evalLock}/></fieldset>;
                 }
                 return <fieldset disabled={viewOnly} className="contents"><AchSelfDiagView currentUser={currentUser} kpiItems={kpiItems}
                   achScores={achScores} setAchScores={setAchScores} kpiSelfText={kpiSelfText} setKpiSelfText={setKpiSelfText}
@@ -6459,6 +6556,8 @@ function App() {
                 growthSelections={growthSelections} setGrowthSelections={setGrowthSelections}
                 kpiStructure={kpiStructure} viewOnly={viewOnly||kpiBusy}/>;
             })()
+          : evalTab==="selfDiag"&&showSelfDiagTab&&evalLock&&getRow(progressFull,currentUser.empNo,"본인진단")?.status!=="완료"
+          ? <EvalNotOpen date={evalLock}/>
           : evalTab==="selfDiag"&&showSelfDiagTab
           ? <fieldset disabled={viewOnly} className="contents"><SelfDiagView currentUser={currentUser} progressRows={progressFull} setProgressRows={editProgress}
               leaderCompetencies={leaderCompetencies} memberCompetencies={memberCompetencies}
